@@ -1,6 +1,6 @@
 # Azure PHP Scout
 
-Find Azure services that may need a PHP or NGINX security update. Azure PHP Scout
+Find Azure services that may need a PHP, NGINX, TeamViewer or Windows/.NET security update. Azure PHP Scout
 combines read-only Azure inventory, TCP/HTTP discovery, and source-linked PHP and
 NGINX version assessment in a self-hosted dashboard and CLI.
 
@@ -24,13 +24,17 @@ NGINX version assessment in a self-hosted dashboard and CLI.
   and services whose runtime version needs verification.
 - Runs scans in a persistent, cancellable queue with live coverage, history,
   isolated artifacts, and offline HTML/CSV/JSON exports.
+- Optionally inspects TeamViewer versions on Windows VMs against TeamViewer's security bulletins, and
+  checks Windows VMs for the NemesIIS (CVE-2026-142748) IIS/.NET Framework fix.
 - Optionally inspects PHP inside Windows/Linux VMs across all accessible
   subscriptions, one selected subscription, or specific VMs, including
   private VMs, using fixed Azure Run Command scripts.
 
 The bundled catalog tracks **CVE-2026-109618** and **CVE-2026-109619** (PHP core,
 reviewed 21 October 2026) and **CVE-2026-123633** and **CVE-2026-123007** (NGINX
-HTTP/2, reviewed 19 November 2026). It is deliberately scoped to those advisories;
+HTTP/2, reviewed 19 November 2026), and six TeamViewer Windows client bulletins from
+TV-2026-1008 to TV-2026-1017, and **CVE-2026-142748** (NemesIIS, IIS/.NET Framework), all reviewed
+9 December 2026. It is deliberately scoped to those advisories;
 it is not a complete vulnerability database. A version match
 is a triage finding. Verify the serving runtime, deployment conditions, package
 build, and vendor backports before deciding a service's actual patch status.
@@ -224,6 +228,60 @@ a run prevents further submissions and stops waiting, but **cannot cancel a gues
 script already submitted to Azure**. Timeouts and incomplete output remain visible.
 See [guest inspection and permissions](docs/GUEST-INSPECTION.md) for limits,
 supported locations, and the exact authorization required.
+
+## Check TeamViewer on Windows VMs
+
+`--inspect teamviewer` (or **Software to inspect → TeamViewer** in the dashboard's VM guest
+inspection) finds TeamViewer on Windows VMs and compares each version with the fixed release
+in TeamViewer's security bulletins, including the critical TV-2026-1017 (CVE-2026-125690,
+CVSS 10.0). The fixed Windows versions are 15.84.7, 15.64.12 (Windows 7/8), 14.7.48883 and
+13.2.36233.
+
+```sh
+# Every accessible subscription; Linux VMs are skipped without any Azure calls.
+azure-php-scout guest --all-subscriptions --inspect teamviewer -o teamviewer.csv
+
+# Preview the plan, or inspect one selected VM.
+azure-php-scout guest --all-subscriptions --inspect teamviewer --dry-run
+azure-php-scout guest --vm-id /subscriptions/SUB/resourceGroups/RG/providers/Microsoft.Compute/virtualMachines/VM --inspect teamviewer
+```
+
+The fixed script reads installer records, the TeamViewer service/process paths and file version
+metadata; it never starts or changes TeamViewer. Like PHP guest inspection it runs through Azure
+Run Command as SYSTEM and needs Run Command permission. Portable/Quick Support copies in user
+folders, per-user installs and Remote Management add-on components are not inventoried, and an
+installed file version does not prove the version currently running, so "not found" is not proof
+of absence. A version below the fixed release is reported as *potentially affected*: TV-2026-1017
+publishes no affected range, so the whole branch below its fix is treated as affected. Update
+TeamViewer, or remove it from VMs that do not need remote support. See
+[docs/ADVISORIES.md](docs/ADVISORIES.md). Choose one software item (PHP, TeamViewer or NemesIIS) per guest scan.
+
+## Check NemesIIS (CVE-2026-142748) on Windows VMs
+
+`--inspect nemesiis` (or **Software to inspect → NemesIIS** in the dashboard) checks whether a
+Windows VM has the December 2026 fix for CVE-2026-142748, the pre-authentication remote code
+execution flaw in ASP.NET on .NET Framework 3.5 and 4.6.2–4.8.1 that IIS-hosted applications
+(including Exchange, SharePoint and RD Web Access) inherit. It needs no IIS knowledge of your
+applications: the fixed script reads the `System.Web.dll` build in the default .NET Framework
+folders, the .NET 4.x registry release and whether IIS (W3SVC) is running, then compares the build
+with the fixed builds (4.7.4152.0, 4.8.4813.0, 4.8.9366.0 and the matching 2.0.50727.x builds).
+
+```sh
+azure-php-scout guest --all-subscriptions --inspect nemesiis -o nemesiis.csv
+```
+
+A build below the fixed build is *potentially affected*: critical when IIS is running with ASP.NET
+registered, medium when IIS runs without an ASP.NET module, high when it is stopped or unknown,
+medium when IIS was not observed. The scan also records IIS bindings and listening ports, a pending
+reboot and the installed fix KBs, and every guest scan marks VMs with a public IP and inbound NSG
+rules as **Internet-exposed** (configuration analysis; `--no-exposure` skips it). Install the December 2026 .NET Framework
+update and reboot. Windows Server 2012/2012 R2 are reported as exploitable by the researchers but
+had no update in the sources reviewed, so they are flagged for upgrade. The script never loads or
+changes ASP.NET assemblies; it does not inspect individual application code. **Verify the fixed builds against Microsoft's
+advisory**: they come from vendor write-ups (Aikido, Rapid7, Tenable), and the mapping to the
+`System.Web.dll` file version is inferred. Azure
+App Service on Windows is patched by the platform and is not scanned this way; custom Windows
+containers and VMs are your responsibility. Choose one software item per guest scan.
 
 ## Docker
 

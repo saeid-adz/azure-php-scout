@@ -6,6 +6,8 @@ import json
 import re
 
 ASSESSMENT_FIELDS = ["assessment", "riskLevel", "cves", "assessmentBasis", "remediation", "phpSupport", "advisoryReviewedAt"]
+TEAMVIEWER_FIELDS = ["teamviewerAssessment", "teamviewerRiskLevel", "teamviewerCves", "teamviewerBasis", "teamviewerRemediation"]
+NEMESIIS_FIELDS = ["nemesiisAssessment", "nemesiisRiskLevel", "nemesiisCves", "nemesiisBasis", "nemesiisRemediation"]
 NGINX_FIELDS = ["nginxAssessment", "nginxRiskLevel", "nginxCves", "nginxBasis", "nginxRemediation"]
 
 
@@ -155,7 +157,184 @@ def assess_nginx(row, *, rules=None):
     return result
 
 
+def parse_teamviewer_version(value):
+    """TeamViewer versions are MAJOR.MINOR.PATCH (15.84.7, 14.7.48883); a fourth build counter is ignored."""
+    match = re.fullmatch(r"(\d+)\.(\d+)\.(\d+)(?:\.\d+)?", str(value or "").strip())
+    return tuple(map(int, match.groups())) if match else None
+
+
+def teamviewer_branch(version):
+    """Map a version to the branch whose fixed releases apply; None when there is no reviewed branch."""
+    major, minor = version[:2]
+    if major == 15:
+        return "15.64" if minor == 64 else "15"
+    return {14: "14.7", 13: "13.2"}.get(major)
+
+
+def _tuple(value):
+    return tuple(map(int, value.split(".")))
+
+
+def assess_teamviewer(row, *, rules=None):
+    """Compare an observed Windows TeamViewer version with the fixed release of each tracked bulletin."""
+    rules = rules or catalog()["teamviewer"]
+    result = dict(teamviewerAssessment="undetermined", teamviewerRiskLevel="info", teamviewerCves="", matches=[],
+                  teamviewerBasis="No TeamViewer installation was observed.", teamviewerRemediation="")
+    if row.get("teamviewer") not in ("yes", "probable"):
+        return result
+    result.update(teamviewerAssessment="verify_version", teamviewerRiskLevel="medium",
+                  teamviewerBasis="TeamViewer was detected without a usable version.",
+                  teamviewerRemediation="Open TeamViewer on the VM (Help > About) or read the installed file version, then update to the latest release.")
+    version = parse_teamviewer_version(row.get("teamviewerVersion"))
+    if version is None:
+        return result
+    if version[0] < rules["minimum_supported_major"]:
+        result.update(teamviewerAssessment="end_of_life", teamviewerRiskLevel="high",
+                      teamviewerBasis="TeamViewer {} is older than the oldest branch covered by the tracked bulletins (TeamViewer {}); fixes for it are not published here.".format(
+                          row["teamviewerVersion"], rules["minimum_supported_major"]),
+                      teamviewerRemediation="Uninstall it if unused, or upgrade to the current TeamViewer release immediately.")
+        return result
+    branch = teamviewer_branch(version)
+    if branch is None:
+        result.update(teamviewerBasis="TeamViewer {} is outside the branches covered by the tracked bulletins.".format(row["teamviewerVersion"]),
+                      teamviewerRemediation="Confirm the installed release against the TeamViewer security bulletins.")
+        return result
+    cves = []
+    for advisory in rules["advisories"]:
+        fixed = advisory["fixed"].get(branch)
+        if not fixed or version >= _tuple(fixed):
+            continue
+        for cve in advisory["cves"]:
+            introduced = cve.get("introduced")
+            if branch == "15" and introduced and version < _tuple(introduced):
+                continue
+            if cve["id"] not in cves:
+                cves.append(cve["id"])
+        result["matches"].append(dict(id=advisory["id"], title=advisory["title"], severity=advisory["severity"],
+                                      fixedVersion=fixed, url=advisory["url"]))
+    latest = max((_tuple(item["fixed"][branch]) for item in rules["advisories"] if branch in item["fixed"]))
+    latest_text = ".".join(map(str, latest))
+    if result["matches"]:
+        critical = any(match["severity"] == "critical" for match in result["matches"])
+        result.update(teamviewerAssessment="potentially_affected", teamviewerRiskLevel="critical" if critical else "high",
+                      teamviewerCves=", ".join(cves),
+                      teamviewerBasis=("TeamViewer {} is older than the fixed release for {} tracked bulletin{} on this branch. {}".format(
+                          row["teamviewerVersion"], len(result["matches"]), "" if len(result["matches"]) == 1 else "s",
+                          "The newest bulletin (TV-2026-1017, CVSS 10.0, remote code execution) publishes no affected range, so the whole branch below the fix is treated as affected."
+                          if critical else "Verify exploitability and whether the vendor has issued a newer fixed build.")),
+                      teamviewerRemediation=("Update TeamViewer to {} or later (in-product update or download from TeamViewer), then confirm the TeamViewer service restarted on the new version. "
+                                             "Remove TeamViewer from VMs that do not need remote support.").format(latest_text))
+        if branch == "15.64":
+            result["teamviewerRemediation"] += " The 15.64 line is for Windows 7/8; supported Windows releases should run 15.84.7 or later."
+    else:
+        result.update(teamviewerAssessment="no_catalog_match", teamviewerRiskLevel="info",
+                      teamviewerBasis="TeamViewer {} is at or above the fixed release of every tracked bulletin for its branch ({}). This does not establish that the installation is free of vulnerabilities.".format(
+                          row["teamviewerVersion"], latest_text),
+                      teamviewerRemediation="Keep automatic updates enabled and monitor the TeamViewer security bulletins.")
+    return result
+
+
+def parse_file_version(value):
+    match = re.fullmatch(r"(\d+)\.(\d+)\.(\d+)\.(\d+)", str(value or "").strip())
+    return tuple(map(int, match.groups())) if match else None
+
+
+def _dotnet4_branch(version):
+    """Map a .NET Framework 4.x System.Web.dll file version to a fixed-build branch (4.8.1 builds are 4.8.9xxx)."""
+    major, minor, build = version[:3]
+    if major != 4:
+        return None
+    if minor == 8:
+        return "4.8.1" if build >= 9000 else "4.8"
+    return "4.7" if minor == 7 else None
+
+
+def _os_build_number(value):
+    match = re.fullmatch(r"\d+\.\d+\.(\d+)", str(value or ""))
+    return match.group(1) if match else ""
+
+
+EXPOSURE_TEXT = {"internet_exposed": "INTERNET-EXPOSED: {}", "public_restricted": "Public IP with restricted sources: {}",
+                 "behind_load_balancer": "Possibly exposed through a load balancer: {}", "public_no_inbound": "{}", "private": "{}"}
+
+
+def assess_nemesiis(row, *, rules=None):
+    """Compare System.Web.dll builds with the fixed builds for CVE-2026-142748 and weigh IIS exposure."""
+    rules = rules or catalog()["nemesiis"]
+    result = dict(nemesiisAssessment="undetermined", nemesiisRiskLevel="info", nemesiisCves="", matches=[],
+                  nemesiisBasis="No .NET Framework inspection result is available.", nemesiisRemediation="")
+    if row.get("nemesiis") not in ("yes", "probable"):
+        return result
+    v4 = parse_file_version(row.get("systemWebVersion"))
+    v2 = parse_file_version(row.get("systemWeb2Version"))
+    result.update(nemesiisAssessment="verify_version", nemesiisRiskLevel="medium",
+                  nemesiisBasis="No usable System.Web.dll version was observed.",
+                  nemesiisRemediation="Confirm the installed .NET Framework servicing level and that the December 2026 .NET Framework update is installed.")
+    if v4 is None and v2 is None:
+        return result
+    branch = _dotnet4_branch(v4) if v4 else None
+    if v4 is not None and branch is None:
+        result["nemesiisBasis"] = "System.Web.dll {} is outside the .NET Framework branches (4.7, 4.8, 4.8.1) covered by the tracked fixed builds.".format(row["systemWebVersion"])
+        return result
+    below = []
+    if v4 is not None:
+        fixed = rules["fixed"]["v4"][branch]
+        if v4 < parse_file_version(fixed):
+            below.append(("System.Web.dll {} (.NET Framework 4.x)".format(row["systemWebVersion"]), fixed))
+    if v2 is not None:
+        fixed = rules["fixed"].get("v2_by_os_build", {}).get(_os_build_number(row.get("osBuild"))) or rules["fixed"]["v2"][branch or "none"]
+        if v2 < parse_file_version(fixed):
+            below.append(("System.Web.dll {} (.NET Framework 3.5)".format(row["systemWeb2Version"]), fixed))
+    advisory = rules["advisory"]
+    if not below:
+        result.update(nemesiisAssessment="no_catalog_match", nemesiisRiskLevel="info",
+                      nemesiisBasis="System.Web.dll is at or above the fixed build for its .NET Framework branch. This does not establish that the server is free of vulnerabilities.",
+                      nemesiisRemediation="Keep Windows and .NET Framework updates current.")
+        return result
+    state = row.get("iisState") or "unknown"
+    level = {"running": "critical", "stopped": "high", "unknown": "high"}.get(state, "medium")
+    notes = []
+    if state == "running" and row.get("aspnetEnabled") == "no":
+        level = "medium"
+        notes.append("IIS is running but no ASP.NET module is registered in its configuration, so the vulnerable handler is probably not reachable over HTTP; confirm before dismissing.")
+    elif state == "running" and row.get("aspnetEnabled") == "yes":
+        notes.append("ASP.NET is registered in IIS{}.".format(" ({} of {} application pools run managed code)".format(*row["appPools"].split("/")) if re.fullmatch(r"\d+/\d+", row.get("appPools") or "") else ""))
+    if row.get("iisBindings"):
+        notes.append("IIS bindings: {}.".format(", ".join(item.replace(":", " port ", 1).replace(":", " / listening ", 1) for item in row["iisBindings"].split(","))))
+    exposure = row.get("exposure")
+    if exposure == "internet_exposed":
+        notes.append(EXPOSURE_TEXT[exposure].format(row.get("exposureBasis", "")))
+        if level in ("medium", "high"):
+            level = "high" if level == "medium" else level
+    elif exposure in ("public_restricted", "behind_load_balancer"):
+        notes.append(EXPOSURE_TEXT[exposure].format(row.get("exposureBasis", "")))
+    elif exposure in ("private", "public_no_inbound"):
+        notes.append("No inbound Internet path was found in Azure network configuration; the server is still reachable from inside the network.")
+    exposure = {"running": "IIS is running, so ASP.NET applications may be reachable without authentication.",
+                "stopped": "IIS is installed but stopped.",
+                "absent": "IIS (W3SVC) was not observed; the vulnerable framework is present but no IIS-hosted ASP.NET application was seen.",
+                "unknown": "IIS state could not be determined."}.get(state, "IIS state could not be determined.")
+    result["matches"].append(dict(id=advisory["id"], title=advisory["title"], severity=advisory["severity"],
+                                  fixedVersion=below[0][1], url=advisory["url"]))
+    result.update(nemesiisAssessment="potentially_affected", nemesiisRiskLevel=level, nemesiisCves=advisory["id"],
+                  nemesiisBasis="{} is older than the fixed build {}. {} {} Exploitability and the exact fixed build need verification against Microsoft's advisory.".format(
+                      "; ".join(item[0] for item in below), "; ".join(item[1] for item in below), exposure, " ".join(notes)),
+                  nemesiisRemediation=("Install the December 2026 .NET Framework security update for this Windows version, then reboot (a restart is required). "
+                                       "Where an immediate update is impossible, restrict public access to IIS or apply the Azure WAF CVE2026142748 rules; these cover known exploit patterns only."))
+    if row.get("pendingReboot") == "yes":
+        result["nemesiisRemediation"] = "A restart is pending on this VM: if the December .NET Framework update is already installed, restarting it may complete the fix. " + result["nemesiisRemediation"]
+    if row.get("fixKbsInstalled"):
+        result["nemesiisBasis"] += " Fix update(s) reported installed: {}; the older file version suggests a restart is still needed or a different servicing branch applies.".format(row["fixKbsInstalled"])
+    build = str(row.get("osBuild") or "")
+    if re.match(r"6\.[23]\.", build):
+        result["nemesiisRemediation"] += " " + rules["no_fix_listed"] + " Plan an upgrade to a supported Windows Server release."
+    return result
+
+
 def enrich(row, **kwargs):
     assessment = assess(row, **kwargs)
     nginx = assess_nginx(row)
-    return dict(row, **{key: assessment[key] for key in ASSESSMENT_FIELDS}, **{key: nginx[key] for key in NGINX_FIELDS})
+    teamviewer = assess_teamviewer(row)
+    nemesiis = assess_nemesiis(row)
+    return dict(row, **{key: assessment[key] for key in ASSESSMENT_FIELDS}, **{key: nginx[key] for key in NGINX_FIELDS},
+                **{key: teamviewer[key] for key in TEAMVIEWER_FIELDS}, **{key: nemesiis[key] for key in NEMESIIS_FIELDS})

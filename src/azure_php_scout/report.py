@@ -6,7 +6,7 @@ from pathlib import Path
 from string import Template
 import tempfile
 from urllib.parse import urlsplit
-from .advisories import assess_nginx, assess, enrich, catalog
+from .advisories import assess_nemesiis, assess_nginx, assess_teamviewer, assess, enrich, catalog
 from .snapshots import replace_snapshot
 
 CONTROL_ESCAPES = {code: "\\x{:02x}".format(code) for code in range(32) if code not in (9, 10, 13)}
@@ -68,8 +68,13 @@ def result_row(row):
     wp = row.get("wordpress") if row.get("wordpress") in ("yes", "probable") else "unknown"
     nginx = row.get("nginx") if row.get("nginx") in ("yes", "probable") else "unknown"
     nginx_assessment = assess_nginx(row)
+    teamviewer = row.get("teamviewer") if row.get("teamviewer") in ("yes", "probable") else "unknown"
+    teamviewer_assessment = assess_teamviewer(row)
+    teamviewer_only = row.get("stack") in ("teamviewer", "nemesiis")
+    nemesiis = row.get("nemesiis") if row.get("nemesiis") in ("yes", "probable") else "unknown"
+    nemesiis_assessment = assess_nemesiis(row)
     reachable = "yes" if row.get("reachable") == "yes" else "no"
-    rank = 0 if "yes" in (php, wp, nginx) else 1 if "probable" in (php, wp, nginx) else 2 if reachable == "yes" else 3
+    rank = 0 if "yes" in (php, wp, nginx, teamviewer, nemesiis) else 1 if "probable" in (php, wp, nginx, teamviewer, nemesiis) else 2 if reachable == "yes" else 3
     details = []
     for label, key in (("Page title", "title"), ("Server", "server"), ("Resource group", "resourceGroup"),
                        ("OS", "os"), ("Inventory state", "powerState"), ("App state", "state"),
@@ -78,9 +83,14 @@ def result_row(row):
                        ("Public network access", "publicNetworkAccess"), ("TCP open", "tcpOpen"), ("Protocol", "service"), ("HTTP/2 negotiated", "http2"), ("VM resource ID", "vmId")):
         if row.get(key) not in (None, ""):
             details.append('<dt>{}</dt><dd>{}</dd>'.format(label, text(row[key])))
+    for label, key in (("Network exposure", "exposure"), ("Public IP", "publicIps"), ("Ports allowed from Internet", "exposedPorts"), ("Ports allowed from specific sources", "restrictedPorts"),
+                       ("Exposure basis", "exposureBasis"), ("ASP.NET registered", "aspnetEnabled"), ("IIS bindings", "iisBindings"), ("App pools (managed/total)", "appPools"),
+                       ("Pending reboot", "pendingReboot"), ("Fix KBs installed", "fixKbsInstalled")):
+        if row.get(key):
+            details.append('<dt>{}</dt><dd>{}</dd>'.format(label, text(row[key])))
     for label, key in (("Evidence source", "evidenceSource"), ("Guest status", "guestStatus"),
                        ("Installation path", "guestPath"), ("Package", "guestPackage"),
-                       ("Vendor package version", "guestPackageVersion"), ("PHP process observed", "guestProcessObserved"),
+                       ("Vendor package version", "guestPackageVersion"), ({"teamviewer": "TeamViewer process observed", "nemesiis": "IIS state"}.get(row.get("stack"), "PHP process observed"), "iisState" if row.get("stack") == "nemesiis" else "guestProcessObserved"),
                        ("Guest coverage", "guestCoverage"), ("Inspection script SHA-256", "guestScriptSha256")):
         if row.get(key):
             details.append('<dt>{}</dt><dd>{}</dd>'.format(label, text(row[key])))
@@ -97,15 +107,27 @@ def result_row(row):
         http = '<span class="http-code">Guest inspection</span><small>{}</small>'.format(text(row.get("guestStatus")))
     endpoint = row.get("finalUrl") or row.get("url")
     label = row.get("hostname") or row.get("target") or "—"
-    return '''<tr class="result" data-customer="{customer}" data-php="{php}" data-wp="{wp}" data-nginx="{nginx}"
+    return '''<tr class="result" data-customer="{customer}" data-php="{php}" data-wp="{wp}" data-nginx="{nginx}" data-teamviewer="{teamviewer}" data-nemesiis="{nemesiis}"
  data-reachable="{reachable}" data-rank="{rank}" data-target="{target}" data-port="{port}" data-resource="{resource_type}" data-guest-status="{guest_status}">
  <td><strong>{customer}</strong><small>{asset}</small><small>{resource_label}</small></td>
  <td class="endpoint">{link}<small>{endpoint_detail}</small></td>
- <td>{http}</td><td>{php_badge}</td><td>{wp_badge}</td><td>{nginx_badge}</td><td>{risk}{nginx_risk}</td>
+ <td>{http}</td><td>{php_badge}</td><td>{wp_badge}</td><td>{nginx_badge}</td><td>{teamviewer_badge}</td><td>{nemesiis_badge}</td><td>{risk}{nginx_risk}{teamviewer_risk}{nemesiis_risk}</td>
  <td><details><summary>View details</summary><div class="detail-content"><dl>{details}</dl>
- <h4>Detection evidence</h4><p>{evidence}</p><h4>Version assessment</h4><p>{basis}</p>
- <h4>Recommended action</h4><p>{remediation}</p>{advisories}{nginx_section}{note}</div></details></td></tr>'''.format(
+ <h4>Detection evidence</h4><p>{evidence}</p>{php_section}{advisories}{nginx_section}{teamviewer_section}{nemesiis_section}{note}</div></details></td></tr>'''.format(
         customer=text(customer), asset=text(asset), php=php, wp=wp, nginx=nginx, nginx_badge=badge(nginx, row.get("nginxVersion")),
+        nemesiis=nemesiis, nemesiis_badge=badge(nemesiis, row.get("systemWebVersion") or row.get("systemWeb2Version")),
+        nemesiis_risk=('<span class="risk {}">NemesIIS {}</span>'.format(text(nemesiis_assessment["nemesiisRiskLevel"]), text(nemesiis_assessment["nemesiisAssessment"].replace("_", " ")))
+                       if nemesiis != "unknown" else ""),
+        nemesiis_section=('<h4>NemesIIS assessment (CVE-2026-142748)</h4><p>{}</p><p>{}</p>{}'.format(
+            text(nemesiis_assessment["nemesiisBasis"]), text(nemesiis_assessment["nemesiisRemediation"]),
+            "".join('<p>{} · fixed build {}</p>'.format(safe_link(item["url"], item["id"]), text(item["fixedVersion"])) for item in nemesiis_assessment["matches"])) if nemesiis != "unknown" else ""),
+        teamviewer=teamviewer, teamviewer_badge=badge(teamviewer, row.get("teamviewerVersion")),
+        teamviewer_risk=('<span class="risk {}">TeamViewer {}</span>'.format(text(teamviewer_assessment["teamviewerRiskLevel"]), text(teamviewer_assessment["teamviewerAssessment"].replace("_", " ")))
+                         if teamviewer != "unknown" else ""),
+        teamviewer_section=('<h4>TeamViewer assessment</h4><p>{}</p><p>{}</p>{}{}'.format(
+            text(teamviewer_assessment["teamviewerBasis"]), text(teamviewer_assessment["teamviewerRemediation"]),
+            '<p>CVEs: {}</p>'.format(text(teamviewer_assessment["teamviewerCves"])) if teamviewer_assessment["teamviewerCves"] else "",
+            "".join('<p>{} · fixed in {}</p>'.format(safe_link(item["url"], item["id"]), text(item["fixedVersion"])) for item in teamviewer_assessment["matches"])) if teamviewer != "unknown" else ""),
         nginx_risk=('<span class="risk {}">nginx {}</span>'.format(text(nginx_assessment["nginxRiskLevel"]), text(nginx_assessment["nginxAssessment"].replace("_", " ")))
                     if nginx != "unknown" else ""),
         nginx_section=('<h4>NGINX assessment</h4><p>{}</p><p>{}</p>{}'.format(
@@ -118,8 +140,9 @@ def result_row(row):
         wp_badge=badge(wp, row.get("wordpressVersion")), details="".join(details),
         evidence=text(evidence), note=note, resource_type=text(resource_type),
         resource_label=text(RESOURCE_LABELS.get(resource_type, resource_type)),
-        risk='<span class="risk {}">{}</span>'.format(text(assessment["riskLevel"]), text(assessment["assessment"].replace("_", " "))),
-        basis=text(assessment["assessmentBasis"]), remediation=text(assessment["remediation"]),
+        risk=('' if teamviewer_only else '<span class="risk {}">{}</span>'.format(text(assessment["riskLevel"]), text(assessment["assessment"].replace("_", " ")))),
+        php_section=("" if teamviewer_only else '<h4>Version assessment</h4><p>{}</p><h4>Recommended action</h4><p>{}</p>'.format(
+            text(assessment["assessmentBasis"]), text(assessment["remediation"]))),
         advisories="".join('<p>{}</p>'.format(safe_link(item["url"], item["id"])) for item in assessment["matches"]))
 
 
@@ -195,6 +218,8 @@ def write_html_report(path, rows, *, status="complete", expected=None, scope=Non
     php = Counter(row.get("php") for row in unique.values())
     wp = Counter(row.get("wordpress") for row in unique.values())
     nginx = Counter(row.get("nginx") for row in unique.values())
+    teamviewer = Counter(row.get("teamviewer") for row in unique.values())
+    nemesiis = Counter(row.get("nemesiis") for row in unique.values())
     customers = sorted({row.get("subscription") or "Unassigned" for row in rows}, key=str.casefold)
     labels = {"complete": "Scan complete", "imported": "Imported CSV results",
               "running": "Scan in progress", "interrupted": "Scan interrupted", "failed": "Scan incomplete"}
@@ -208,13 +233,19 @@ def write_html_report(path, rows, *, status="complete", expected=None, scope=Non
         wp_count=wp["yes"] + wp["probable"], wp_yes=wp["yes"], wp_probable=wp["probable"],
         nginx_count=nginx["yes"] + nginx["probable"], nginx_yes=nginx["yes"], nginx_probable=nginx["probable"],
         nginx_potential=sum(row.get("nginxAssessment") == "potentially_affected" for row in unique.values()),
+        teamviewer_count=teamviewer["yes"] + teamviewer["probable"], teamviewer_yes=teamviewer["yes"], teamviewer_probable=teamviewer["probable"],
+        teamviewer_potential=sum(row.get("teamviewerAssessment") == "potentially_affected" for row in unique.values()),
+        nemesiis_count=nemesiis["yes"] + nemesiis["probable"],
+        nemesiis_potential=sum(row.get("nemesiisAssessment") == "potentially_affected" for row in unique.values()),
+        nemesiis_advisory_date=text(catalog()["nemesiis"]["reviewed_at"]),
+        teamviewer_advisory_date=text(catalog()["teamviewer"]["reviewed_at"]),
         nginx_advisory_date=text(catalog()["nginx"]["reviewed_at"]),
         row_count=len(rows),
         progress=round(100 * total / expected) if expected else 0,
         customer_options="".join('<option value="{0}">{0}</option>'.format(text(customer)) for customer in customers),
         rows="\n".join(result_row(row) for row in sorted(rows, key=lambda row: (
-            0 if "yes" in (row.get("wordpress"), row.get("php"), row.get("nginx")) else
-            1 if "probable" in (row.get("wordpress"), row.get("php"), row.get("nginx")) else
+            0 if "yes" in (row.get("wordpress"), row.get("php"), row.get("nginx"), row.get("teamviewer"), row.get("nemesiis")) else
+            1 if "probable" in (row.get("wordpress"), row.get("php"), row.get("nginx"), row.get("teamviewer"), row.get("nemesiis")) else
             2 if row.get("reachable") == "yes" else 3,
             str(row.get("subscription", "")).casefold(), endpoint_key(row)))),
         empty_hidden=" hidden" if rows else "",

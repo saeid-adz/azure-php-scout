@@ -67,6 +67,8 @@ class ScanRequest(BaseModel):
     guest_all_subscriptions: bool = False
     guest_retry_scan: str | None = None
     guest_timeout: int = Field(default=180, ge=60, le=1800)
+    guest_workers: int = Field(default=5, ge=1, le=20)
+    guest_inspect: Literal["php", "teamviewer", "nemesiis"] = "php"
 
     @field_validator("guest_subscription", "guest_retry_scan")
     @classmethod
@@ -107,6 +109,8 @@ class ScanRequest(BaseModel):
             raise ValueError("Choose all subscriptions, one subscription, specific VM IDs, or a previous guest scan to retry")
         if self.mode == "guest" and (self.guest_subscription or self.guest_all_subscriptions or self.guest_retry_scan) and self.subscriptions:
             raise ValueError("Guest subscription scopes cannot be combined with subscription browsing filters")
+        if self.mode != "guest" and self.guest_inspect != "php":
+            raise ValueError("The guest software choice is only used in guest inspection mode")
         if self.mode != "guest" and (self.vm_ids or self.guest_subscription or self.guest_all_subscriptions or self.guest_retry_scan):
             raise ValueError("Guest subscription and VM resource IDs are only used in guest inspection mode")
         if self.mode == "targets" and not self.targets:
@@ -184,7 +188,7 @@ def create_app(data_dir=None, token=None):
     def status():
         return dict(version=__version__, azureCliAvailable=shutil.which("az") is not None,
                     advisoryReviewedAt=catalog()["reviewed_at"], advisoryScope=catalog()["scope"],
-                    advisoryIds=[item["id"] for item in catalog()["advisories"] + catalog()["nginx"]["advisories"]])
+                    advisoryIds=[item["id"] for item in catalog()["advisories"] + catalog()["nginx"]["advisories"] + catalog()["teamviewer"]["advisories"] + [catalog()["nemesiis"]["advisory"]]])
 
     @app.get("/api/advisories", dependencies=auth)
     def advisories():
@@ -211,8 +215,11 @@ def create_app(data_dir=None, token=None):
             raise HTTPException(503, str(exc)) from exc
 
     @app.get("/api/guest/scripts/{os_name}", dependencies=auth)
-    def guest_script(os_name: Literal["Linux", "Windows"]):
-        return script_info(os_name)
+    def guest_script(os_name: Literal["Linux", "Windows"], inspection: Literal["php", "teamviewer", "nemesiis"] = "php"):
+        try:
+            return script_info(os_name, inspection)
+        except KeyError as exc:
+            raise HTTPException(404, "No {} inspection script exists for {} VMs".format(inspection, os_name)) from exc
 
     @app.post("/api/scans", status_code=202, dependencies=auth)
     def create_scan(config: ScanRequest):
@@ -222,6 +229,7 @@ def create_app(data_dir=None, token=None):
             parent = job(config.guest_retry_scan)
             if parent["config"]["mode"] != "guest" or parent["state"] in ("queued", "running", "cancelling"):
                 raise HTTPException(409, "Select a finished VM guest scan to retry")
+            config.guest_inspect = parent["config"].get("guest_inspect", "php")
             try:
                 retry_input(app.state.jobs.directory(config.guest_retry_scan) / "results.csv")
             except (ValueError, OSError) as exc:
@@ -251,10 +259,14 @@ def create_app(data_dir=None, token=None):
         rows = app.state.jobs.rows(job_id)
         selected = [row for row in rows if (not q or q.casefold() in " ".join(str(value) for value in row.values()).casefold())
                     and (not resource_type or row.get("resourceType") == resource_type)
-                    and (not assessment or assessment in (row.get("assessment"), row.get("nginxAssessment") if row.get("nginx") in ("yes", "probable") else None))]
+                    and (not assessment or assessment in (row.get("assessment"), row.get("nginxAssessment") if row.get("nginx") in ("yes", "probable") else None,
+                                                          row.get("teamviewerAssessment") if row.get("teamviewer") in ("yes", "probable") else None,
+                                                          row.get("nemesiisAssessment") if row.get("nemesiis") in ("yes", "probable") else None))]
         priority = {"critical": 0, "high": 1, "medium": 2, "info": 3}
         selected.sort(key=lambda row: (min(priority.get(row.get("riskLevel"), 4), priority.get(row.get("nginxRiskLevel"), 4)
-                                           if row.get("nginx") in ("yes", "probable") else 4), row.get("target", ""), str(row.get("port", ""))))
+                                           if row.get("nginx") in ("yes", "probable") else 4,
+                                           priority.get(row.get("teamviewerRiskLevel"), 4) if row.get("teamviewer") in ("yes", "probable") else 4,
+                                           priority.get(row.get("nemesiisRiskLevel"), 4) if row.get("nemesiis") in ("yes", "probable") else 4), row.get("target", ""), str(row.get("port", ""))))
         return dict(total=len(selected), offset=offset, limit=limit, rows=selected[offset:offset + limit])
 
     @app.post("/api/scans/{job_id}/cancel", dependencies=auth)

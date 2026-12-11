@@ -13,7 +13,7 @@ The service does not enable cross-origin browser access.
 | GET | `/api/advisories` | Bundled catalog and primary source links. |
 | GET | `/api/azure/subscriptions` | Enabled subscriptions visible to the host CLI. |
 | GET | `/api/azure/vms?subscription=UUID` | VM inventory including private Windows/Linux VMs; repeat subscription to scope browsing. Returns `{vms, errors}`. |
-| GET | `/api/guest/scripts/{os}` | Fixed `Linux`/`Windows` script, command ID, filename, and SHA-256 for operator review. |
+| GET | `/api/guest/scripts/{os}` | Fixed `Linux`/`Windows` script, command ID, filename, and SHA-256 for operator review. Add `?inspection=teamviewer` or `?inspection=nemesiis` for the Windows scripts (404 for Linux). |
 | GET | `/api/scans` | Latest 200 runs, with configuration and state. |
 | POST | `/api/scans` | Queue a run, returning HTTP 202 and its UUID. |
 | GET | `/api/scans/{id}` | Current summary and coverage snapshot. |
@@ -63,7 +63,7 @@ be empty with either subscription execution scope. Guest fields are rejected in
 other modes. The worker resolves inventory before executing commands. Failed or
 incomplete discovery prevents submission in the affected subscriptions; account-wide
 mode continues with successful subscriptions. Non-enabled subscriptions are recorded
-as skipped. `guest_timeout` is 60–1800 seconds (default 180). No caller-supplied
+as skipped. `guest_timeout` is 60–1800 seconds (default 180). `guest_workers` (1–20, default 5) is how many VMs are inspected at the same time. Guest results include `exposure`, `publicIps` and `exposedPorts` (Azure configuration analysis), and the coverage `guest.subscriptionResults` entries carry a `status` and grouped `reasons` per customer. `guest_inspect` is `php` (default), `teamviewer` or `nemesiis` (both Windows VMs only; other VMs are skipped); a retry inherits the source scan's value. No caller-supplied
 script or command is accepted. The guest
 worker checks that the VM is running with a ready agent before submission and
 selects the fixed OS-specific script. Guest commands run sequentially.

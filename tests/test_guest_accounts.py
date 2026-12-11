@@ -112,6 +112,26 @@ class AccountGuestTests(unittest.TestCase):
         self.assertEqual(set(queried), {item['id'] for item in accounts})
         self.assertTrue(all(item['discoveryStatus'] == 'complete' for item in result['subscriptions']))
 
+    def test_vms_are_inspected_concurrently(self):
+        import threading, time
+        active, peak, lock = [0], [0], threading.Lock()
+        def invoke(identifier, os, timeout, stop):
+            with lock:
+                active[0] += 1
+                peak[0] = max(peak[0], active[0])
+            time.sleep(0.2)
+            with lock:
+                active[0] -= 1
+            return output(os=os)
+        for workers, expected in ((1, 1), (4, 2)):
+            peak[0] = 0
+            with tempfile.TemporaryDirectory() as folder:
+                destination = Path(folder) / 'results.csv'
+                guest.run_guest([], destination, all_subscriptions=True, runner=account_reader, invoker=invoke, workers=workers)
+                scope = json.loads(destination.with_suffix('.coverage.json').read_text())
+                self.assertEqual(scope['guest']['checked'], 2)
+            self.assertEqual(peak[0], expected)
+
     def test_combined_report_contains_all_subscriptions_private_vms_and_failures(self):
         submitted = []
         def invoke(identifier, os, timeout, stop):

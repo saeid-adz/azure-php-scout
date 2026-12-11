@@ -1,108 +1,314 @@
 {
-  "schema_version": 1,
-  "reviewed_at": "2026-10-21",
-  "scope": "Two PHP core advisories published on 2026-10-21; this is not an exhaustive vulnerability database.",
-  "announcement": "https://www.php.net/archive/2026.php#2026-10-21-5",
-  "advisories": [
-    {
-      "id": "CVE-2026-109618",
-      "title": "RCE via OOM corruption",
-      "severity": "critical",
-      "cvss": 9.2,
-      "published": "2026-10-21",
-      "url": "https://github.com/php/php-src/security/advisories/GHSA-w8hw-w9fx-j79w",
-      "fixed": {
-        "8.2": "8.2.35",
-        "8.3": "8.3.36",
-        "8.4": "8.4.27",
-        "8.5": "8.5.12"
-      }
-    },
-    {
-      "id": "CVE-2026-109619",
-      "title": "RCE via stale global state",
-      "severity": "critical",
-      "cvss": 9.2,
-      "published": "2026-10-21",
-      "url": "https://github.com/php/php-src/security/advisories/GHSA-6wmf-4rv5-p3rp",
-      "fixed": {
-        "8.2": "8.2.35",
-        "8.3": "8.3.36",
-        "8.4": "8.4.27",
-        "8.5": "8.5.12"
-      }
-    }
-  ],
-  "lifecycle_source": "https://www.php.net/supported-versions.php",
-  "lifecycle": {
-    "8.2": {
-      "active_until": "2024-12-31",
-      "security_until": "2026-12-31"
-    },
-    "8.3": {
-      "active_until": "2025-12-31",
-      "security_until": "2027-12-31"
-    },
-    "8.4": {
-      "active_until": "2026-12-31",
-      "security_until": "2028-12-31"
-    },
-    "8.5": {
-      "active_until": "2027-12-31",
-      "security_until": "2029-12-31"
-    }
+ "schema_version": 1,
+ "reviewed_at": "2026-10-21",
+ "scope": "Two PHP core advisories published on 2026-10-21; this is not an exhaustive vulnerability database.",
+ "announcement": "https://www.php.net/archive/2026.php#2026-10-21-5",
+ "advisories": [
+  {
+   "id": "CVE-2026-109618",
+   "title": "RCE via OOM corruption",
+   "severity": "critical",
+   "cvss": 9.2,
+   "published": "2026-10-21",
+   "url": "https://github.com/php/php-src/security/advisories/GHSA-w8hw-w9fx-j79w",
+   "fixed": {
+    "8.2": "8.2.35",
+    "8.3": "8.3.36",
+    "8.4": "8.4.27",
+    "8.5": "8.5.12"
+   }
   },
-  "legacy_eol_before": "8.2.0",
-  "legacy_source": "https://www.php.net/eol.php",
-  "nginx": {
-    "reviewed_at": "2026-11-19",
-    "scope": "Two NGINX client-facing HTTP/2 advisories (CVE-2026-123633, CVE-2026-123007) as summarized by CyberSecurityNews; F5 advisories K000163928 and K000164058 were not independently retrieved. This is not an exhaustive NGINX vulnerability database.",
-    "announcement": "https://cybersecuritynews.com/nginx-http-2-vulnerabilities/",
-    "advisories": [
-      {
-        "id": "CVE-2026-123633",
-        "title": "Use-after-free in client-facing HTTP/2 handling",
-        "severity": "critical",
-        "cvss": 9.2,
-        "url": "https://my.f5.com/manage/s/article/K000163928",
-        "ranges": [
-          [
-            "1.19.7",
-            "1.30.6"
-          ],
-          [
-            "1.31.0",
-            "1.31.8"
-          ]
-        ],
-        "fixed": {
-          "1.30": "1.30.7",
-          "1.31": "1.31.9"
-        },
-        "condition": "Client-facing HTTP/2, proxying to a backend, and a worker low on available connections."
-      },
-      {
-        "id": "CVE-2026-123007",
-        "title": "Remote code execution in client-facing HTTP/2 handling",
-        "severity": "critical",
-        "cvss": 9.2,
-        "url": "https://my.f5.com/manage/s/article/K000164058",
-        "ranges": [
-          [
-            "1.9.5",
-            "1.30.6"
-          ],
-          [
-            "1.31.0",
-            "1.31.8"
-          ]
-        ],
-        "fixed": {
-          "1.30": "1.30.7",
-          "1.31": "1.31.9"
-        },
-        "condition": "Client-facing HTTP/2; reported to affect servers that only serve static files."
-      }
-    ]
+  {
+   "id": "CVE-2026-109619",
+   "title": "RCE via stale global state",
+   "severity": "critical",
+   "cvss": 9.2,
+   "published": "2026-10-21",
+   "url": "https://github.com/php/php-src/security/advisories/GHSA-6wmf-4rv5-p3rp",
+   "fixed": {
+    "8.2": "8.2.35",
+    "8.3": "8.3.36",
+    "8.4": "8.4.27",
+    "8.5": "8.5.12"
+   }
   }
+ ],
+ "lifecycle_source": "https://www.php.net/supported-versions.php",
+ "lifecycle": {
+  "8.2": {
+   "active_until": "2024-12-31",
+   "security_until": "2026-12-31"
+  },
+  "8.3": {
+   "active_until": "2025-12-31",
+   "security_until": "2027-12-31"
+  },
+  "8.4": {
+   "active_until": "2026-12-31",
+   "security_until": "2028-12-31"
+  },
+  "8.5": {
+   "active_until": "2027-12-31",
+   "security_until": "2029-12-31"
+  }
+ },
+ "legacy_eol_before": "8.2.0",
+ "legacy_source": "https://www.php.net/eol.php",
+ "nginx": {
+  "reviewed_at": "2026-11-19",
+  "scope": "Two NGINX client-facing HTTP/2 advisories (CVE-2026-123633, CVE-2026-123007) as summarized by CyberSecurityNews; F5 advisories K000163928 and K000164058 were not independently retrieved. This is not an exhaustive NGINX vulnerability database.",
+  "announcement": "https://cybersecuritynews.com/nginx-http-2-vulnerabilities/",
+  "advisories": [
+   {
+    "id": "CVE-2026-123633",
+    "title": "Use-after-free in client-facing HTTP/2 handling",
+    "severity": "critical",
+    "cvss": 9.2,
+    "url": "https://my.f5.com/manage/s/article/K000163928",
+    "ranges": [
+     [
+      "1.19.7",
+      "1.30.6"
+     ],
+     [
+      "1.31.0",
+      "1.31.8"
+     ]
+    ],
+    "fixed": {
+     "1.30": "1.30.7",
+     "1.31": "1.31.9"
+    },
+    "condition": "Client-facing HTTP/2, proxying to a backend, and a worker low on available connections."
+   },
+   {
+    "id": "CVE-2026-123007",
+    "title": "Remote code execution in client-facing HTTP/2 handling",
+    "severity": "critical",
+    "cvss": 9.2,
+    "url": "https://my.f5.com/manage/s/article/K000164058",
+    "ranges": [
+     [
+      "1.9.5",
+      "1.30.6"
+     ],
+     [
+      "1.31.0",
+      "1.31.8"
+     ]
+    ],
+    "fixed": {
+     "1.30": "1.30.7",
+     "1.31": "1.31.9"
+    },
+    "condition": "Client-facing HTTP/2; reported to affect servers that only serve static files."
+   }
+  ]
+ },
+ "teamviewer": {
+  "reviewed_at": "2026-12-09",
+  "scope": "Windows TeamViewer client (Full Client, Host, Quick Support, Portable) security bulletins TV-2026-1008, -1010, -1011, -1012, -1015 and -1017, read from the TeamViewer Trust Center on 2026-12-09. TV-2026-1003 could not be retrieved and Remote Management add-on components (Monitoring, Patch Management, Backup) are not inventoried. This is not an exhaustive vulnerability database.",
+  "announcement": "https://www.teamviewer.com/en/resources/trust-center/security-bulletins/",
+  "note": "TV-2026-1017 does not publish an affected-version range, so any version below its fixed release on the same branch is treated as potentially affected.",
+  "branches": {
+   "15": "TeamViewer 15 (current line)",
+   "15.64": "TeamViewer 15.64 (Windows 7/8 line)",
+   "14.7": "TeamViewer 14",
+   "13.2": "TeamViewer 13"
+  },
+  "minimum_supported_major": 13,
+  "advisories": [
+   {
+    "id": "TV-2026-1017",
+    "title": "Critical vulnerability chain in TeamViewer clients (remote code execution)",
+    "severity": "critical",
+    "cvss": 10.0,
+    "published": "2026-12-07",
+    "url": "https://www.teamviewer.com/en/resources/trust-center/security-bulletins/tv-2026-1017/",
+    "cves": [
+     {
+      "id": "CVE-2026-125690"
+     }
+    ],
+    "fixed": {
+     "15": "15.84.7",
+     "15.64": "15.64.12",
+     "14.7": "14.7.48883",
+     "13.2": "13.2.36233"
+    }
+   },
+   {
+    "id": "TV-2026-1015",
+    "title": "Security update for vulnerabilities in TeamViewer clients",
+    "severity": "high",
+    "cvss": 8.8,
+    "published": "2026-12-03",
+    "url": "https://www.teamviewer.com/en/resources/trust-center/security-bulletins/tv-2026-1015/",
+    "cves": [
+     {
+      "id": "CVE-2026-125686",
+      "introduced": "15.80"
+     },
+     {
+      "id": "CVE-2026-125687"
+     },
+     {
+      "id": "CVE-2026-125689"
+     }
+    ],
+    "fixed": {
+     "15": "15.84",
+     "15.64": "15.64.11",
+     "14.7": "14.7.48879",
+     "13.2": "13.2.36232"
+    }
+   },
+   {
+    "id": "TV-2026-1012",
+    "title": "Security update for TeamViewer client and Remote Management components",
+    "severity": "high",
+    "cvss": 7.8,
+    "published": "2026-10-27",
+    "url": "https://www.teamviewer.com/en/resources/trust-center/security-bulletins/tv-2026-1012/",
+    "cves": [
+     {
+      "id": "CVE-2026-92375"
+     },
+     {
+      "id": "CVE-2026-92377"
+     },
+     {
+      "id": "CVE-2026-111583"
+     }
+    ],
+    "fixed": {
+     "15": "15.83",
+     "15.64": "15.64.10",
+     "14.7": "14.7.48868",
+     "13.2": "13.2.36231"
+    }
+   },
+   {
+    "id": "TV-2026-1011",
+    "title": "Security update for vulnerabilities in TeamViewer clients",
+    "severity": "high",
+    "cvss": 8.8,
+    "published": "2026-10-27",
+    "url": "https://www.teamviewer.com/en/resources/trust-center/security-bulletins/tv-2026-1011/",
+    "cves": [
+     {
+      "id": "CVE-2026-111585"
+     }
+    ],
+    "fixed": {
+     "15": "15.83",
+     "15.64": "15.64.10",
+     "14.7": "14.7.48868",
+     "13.2": "13.2.36231"
+    }
+   },
+   {
+    "id": "TV-2026-1010",
+    "title": "Security update for multiple vulnerabilities in TeamViewer clients",
+    "severity": "high",
+    "cvss": 8.8,
+    "published": "2026-09-29",
+    "url": "https://www.teamviewer.com/en/resources/trust-center/security-bulletins/tv-2026-1010/",
+    "cves": [
+     {
+      "id": "CVE-2026-19743"
+     },
+     {
+      "id": "CVE-2026-92370"
+     }
+    ],
+    "fixed": {
+     "15": "15.82",
+     "15.64": "15.64.8",
+     "14.7": "14.7.48855",
+     "13.2": "13.2.36230"
+    }
+   },
+   {
+    "id": "TV-2026-1008",
+    "title": "Improper validation of file paths in TeamViewer desktop clients",
+    "severity": "high",
+    "cvss": 7.5,
+    "published": "2026-08-26",
+    "url": "https://www.teamviewer.com/en/resources/trust-center/security-bulletins/tv-2026-1008/",
+    "cves": [
+     {
+      "id": "CVE-2026-16444"
+     }
+    ],
+    "fixed": {
+     "15": "15.81.5",
+     "15.64": "15.64.7",
+     "14.7": "14.7.48833",
+     "13.2": "13.2.36229"
+    }
+   }
+  ]
+ },
+ "nemesiis": {
+  "reviewed_at": "2026-12-10",
+  "scope": "CVE-2026-142748 (NemesIIS): pre-authentication remote code execution in ASP.NET on .NET Framework 3.5 and 4.6.2-4.8.1 hosted by IIS, fixed by the 2026-12-08 .NET Framework updates. Fixed builds and KBs follow the per-Windows-version tables published by Aikido and Rapid7 (server rows identical), cross-checked with Tenable and watchTowr. CISA lists the CVE as exploited.",
+  "note": "Fixed builds are compared with the System.Web.dll file version. That mapping is inferred from the version format; none of the sources names the file. The 3.5 (2.0.50727) fixed build depends on the Windows version, not on the 4.x release. Microsoft's advisory page could not be read: confirm against it.",
+  "advisory": {
+   "id": "CVE-2026-142748",
+   "title": "NemesIIS: unauthenticated remote code execution in ASP.NET on .NET Framework",
+   "severity": "critical",
+   "cvss": 9.8,
+   "published": "2026-12-08",
+   "url": "https://msrc.microsoft.com/update-guide/vulnerability/CVE-2026-142748",
+   "references": [
+    "https://www.rapid7.com/blog/post/etr-nemesiis-cve-2026-142748-critical-unauthenticated-remote-code-execution-in-microsoft-net-framework/",
+    "https://www.aikido.dev/blog/nemesiis",
+    "https://blog.qualys.com/vulnerabilities-threat-research/2026/12/09/nemesiis-cve-2026-142748-find-and-fix-exploited-asp-net-servers-now",
+    "https://www.tenable.com/blog/cve-2026-142748-nemesiis-faq-remote-code-execution-in-microsoft-iis-asp-net-framework",
+    "https://watchtowr.com/intelligence/nemesiis-microsoft-iis-remote-code-execution-cve-2026-142748/"
+   ]
+  },
+  "fixed": {
+   "v4": {
+    "4.7": "4.7.4152.0",
+    "4.8": "4.8.4813.0",
+    "4.8.1": "4.8.9366.0"
+   },
+   "v2_by_os_build": {
+    "14393": "2.0.50727.8990",
+    "17763": "2.0.50727.9077",
+    "19044": "2.0.50727.9192",
+    "19045": "2.0.50727.9192",
+    "20348": "2.0.50727.9192",
+    "22000": "2.0.50727.9192",
+    "22621": "2.0.50727.9192",
+    "22631": "2.0.50727.9192",
+    "26100": "2.0.50727.9192",
+    "26200": "2.0.50727.9192"
+   },
+   "v2": {
+    "none": "2.0.50727.9192",
+    "4.7": "2.0.50727.8990",
+    "4.8": "2.0.50727.9077",
+    "4.8.1": "2.0.50727.9192"
+   }
+  },
+  "no_fix_listed": "Windows Server 2012 and 2012 R2 are reported as exploitable, but Microsoft lists no update for them.",
+  "fix_kbs": [
+   "KB5137282",
+   "KB5137284",
+   "KB5137285",
+   "KB5137286",
+   "KB5137287",
+   "KB5137288",
+   "KB5137289",
+   "KB5137290",
+   "KB5137295",
+   "KB5137297",
+   "KB5137299",
+   "KB5138063",
+   "KB5134786"
+  ]
+ }
 }

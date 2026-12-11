@@ -65,7 +65,7 @@ async function loadSelected() {
   const subscriptionResults = guestScope.subscriptionResults || [];
   $('coverage-scope-label').textContent = guest ? 'Inspection method' : 'VM port scope';
   $('coverage-progress-label').textContent = guest ? 'VM progress' : 'TCP discovery';
-  $('stat-affected').textContent = (summary.potentiallyAffected || 0) + (summary.nginxPotentiallyAffected || 0); $('stat-eol').textContent = summary.endOfLife || 0; $('stat-verify').textContent = (summary.verifyVersion || 0) + (summary.nginxVerify || 0); $('stat-http').textContent = summary.responded || 0;
+  $('stat-affected-note').textContent = summary.exposedAndAffected ? summary.exposedAndAffected + ' of these Internet-exposed' : 'Version matches tracked advisories'; $('stat-affected').textContent = (summary.potentiallyAffected || 0) + (summary.nginxPotentiallyAffected || 0) + (summary.teamviewerPotentiallyAffected || 0) + (summary.nemesiisPotentiallyAffected || 0); $('stat-eol').textContent = summary.endOfLife || 0; $('stat-verify').textContent = (summary.verifyVersion || 0) + (summary.nginxVerify || 0) + (summary.teamviewerVerify || 0) + (summary.nemesiisVerify || 0); $('stat-http').textContent = summary.responded || 0;
   $('stat-http-label').textContent = guest ? 'VMs inspected' : 'HTTP endpoints';
   if (guest) $('stat-http').textContent = guestScope.checked || 0;
   $('stat-endpoints').textContent = guest ? (summary.endpoints || 0) + ' guest evidence records · ' + (discovering ? 'Discovering VMs' : requestedVms + ' VMs in scope') : (summary.endpoints || 0) + ' endpoints checked';
@@ -90,8 +90,14 @@ async function loadSelected() {
   $('progress-text').textContent = tcp.total ? tcp.open + ' open TCP ports · ' + (scope.httpChecked || 0) + ' HTTP checks completed' : job.state === 'queued' ? 'Queued behind the current scan' : 'Collecting inventory and HTTP evidence…';
   if (guest) {
     $('tcp-progress').value = guestScope.requested ? Math.round(100 * guestScope.completed / guestScope.requested) : 0;
-    $('progress-text').textContent = job.state === 'queued' ? 'Queued behind the current scan' : discovering ? 'Discovering subscriptions and VM inventory before command submission…' : 'Inspecting VMs sequentially via the Azure VM Agent…';
+    const done = guestScope.completed || 0, percent = guestScope.requested ? Math.round(100 * done / guestScope.requested) : 0, begun = Date.parse(guestScope.inspectionStartedAt || '');
+    let eta = ''; if (done >= 5 && Number.isFinite(begun) && guestScope.requested > done) { const minutes = Math.ceil(((Date.now() - begun) / done) * (guestScope.requested - done) / 60000); eta = ' · about ' + (minutes >= 90 ? Math.round(minutes / 60) + ' h' : minutes + ' min') + ' left'; }
+    $('progress-text').textContent = job.state === 'queued' ? 'Queued behind the current scan' : discovering ? 'Discovering subscriptions and VM inventory before command submission…' : guestScope.requested ? done + ' / ' + guestScope.requested + ' VMs (' + percent + '%)' + eta : 'Reading network exposure (public IPs and firewall rules)…';
   }
+  const flights = guest && runningStates.has(job.state) ? guestScope.inFlight || [] : [];
+  $('coverage-live').hidden = !flights.length;
+  if (flights.length) { const stages = {starting:'starting', vm_metadata:'reading VM', agent_readiness:'checking agent', run_command:'running check'}; $('coverage-live').replaceChildren(el('strong', '', 'Scanning now (' + flights.length + ')'), ...flights.slice(0, 12).map(item => el('p', '', item.subscription + ' · ' + item.vm + ' · ' + (stages[item.stage] || item.stage)))); }
+  renderCustomers(guestScope, guest);
   const errors = [...(scope.errors || [])]; if (job.error && !errors.includes(job.error) && job.error !== errors.join('; ')) errors.push(job.error);
   if (guest && (scope.remoteMayContinue || ['cancelling','cancelled'].includes(job.state))) errors.push('A guest script already submitted to Azure may still be running. Stopping this scan cannot cancel it; check Azure before retrying.');
   $('coverage-errors').replaceChildren(...errors.map(error => el('p', '', error))); $('coverage-errors').hidden = !errors.length;
@@ -100,6 +106,23 @@ async function loadSelected() {
   $('coverage-subscriptions').replaceChildren(...subscriptionResults.map(info => el('p', '', info.name + ' · ' + info.id + ' · discovery ' + info.discoveryStatus + ' · ' + info.checked + ' / ' + info.requested + ' VMs checked · ' + info.failed + ' failed · ' + info.skipped + ' skipped · ' + info.notSubmitted + ' not submitted' + (info.error ? ' · ' + info.error : ''))));
   $('coverage-skipped').textContent = skipped.length ? skipped.length + (guest ? ' VMs were skipped during guest inspection.' : ' resources have no directly scannable public endpoint.') + ' See the HTML/JSON export for full coverage details.' : 'No skipped resources reported in the current snapshot.';
   await loadFindings();
+}
+function renderCustomers(guestScope, guest) {
+  const box = $('customer-coverage'), customers = guestScope.subscriptionResults || [], totals = guestScope.customerSummary || {};
+  box.hidden = !guest || !customers.length || !customers.some(item => item.status); if (box.hidden) return;
+  const problems = customers.filter(item => item.status === 'not_scanned' || item.status === 'partial').sort((a, b) => (a.status === b.status ? 0 : a.status === 'not_scanned' ? -1 : 1) || (a.name || '').localeCompare(b.name || ''));
+  const label = {not_scanned: 'Not scanned', partial: 'Partly scanned'};
+  const head = el('p', 'customer-summary', 'Customers (subscriptions): ' + (totals.scanned || 0) + ' scanned · ' + (totals.partial || 0) + ' partly · ' + (totals.not_scanned || 0) + ' not scanned · ' + (totals.in_progress || 0) + ' in progress · ' + (totals.pending || 0) + ' waiting · ' + (totals.no_vms || 0) + ' without VMs · ' + (totals.not_applicable || 0) + ' with only non-applicable VMs · ' + (totals.total || customers.length) + ' total');
+  const button = el('button', 'button small secondary', 'Download list (CSV)'); button.type = 'button';
+  button.addEventListener('click', () => {
+    const quote = value => '"' + String(value ?? '').replace(/"/g, '""') + '"';
+    const lines = [['Customer', 'Subscription ID', 'Tenant ID', 'Status', 'VMs', 'Checked', 'Reasons'].map(quote).join(',')].concat(problems.map(item => [item.name, item.id, item.tenantId, label[item.status], item.requested, item.checked, (item.reasons || []).map(reason => reason.reason + ' (' + reason.count + ')').join('; ')].map(quote).join(',')));
+    const link = document.createElement('a'); link.href = URL.createObjectURL(new Blob([lines.join('\n')], {type: 'text/csv'})); link.download = 'customers-not-scanned.csv'; link.click(); URL.revokeObjectURL(link.href);
+  });
+  const table = el('table', 'customer-table'), headRow = el('tr'); for (const name of ['Customer', 'Status', 'VMs checked', 'Why']) headRow.append(el('th', '', name)); table.append(el('thead', '', '')); table.firstChild.append(headRow);
+  const body2 = el('tbody'); for (const item of problems.slice(0, 300)) { const tr = el('tr'); tr.append(el('td', '', item.name + ' · ' + item.id.slice(0, 8)), el('td', '', label[item.status]), el('td', '', item.checked + ' / ' + item.requested), el('td', '', (item.reasons || []).map(reason => reason.reason + (item.requested > 1 ? ' (' + reason.count + ' VM' + (reason.count === 1 ? '' : 's') + ')' : '')).join(' · ') || '—')); body2.append(tr); } table.append(body2);
+  box.replaceChildren(head, ...(problems.length ? [el('div', 'customer-actions', ''), table] : [el('p', 'muted', 'No customer has failed or partly failed so far.')]));
+  if (problems.length) { box.querySelector('.customer-actions').append(el('strong', '', 'Customers not fully scanned (' + problems.length + ')'), button); if (problems.length > 300) box.append(el('p', 'muted', 'Showing 300 of ' + problems.length + '; the CSV has all of them.')); }
 }
 async function loadFindings() {
   if (!state.selected) return;
@@ -115,16 +138,21 @@ async function loadFindings() {
     const guest = row.evidenceSource === 'guest';
     const service = el('td'); service.append(el('span', 'service-name', row.vm || row.app || row.hostname || row.target), el('span', 'endpoint', guest ? row.guestPath || row.guestPackage || 'Azure VM Agent' : (row.hostname || row.target) + ':' + row.port), el('span', 'asset-type', guest ? 'Guest inventory · ' + (row.os || 'VM') : resourceLabels[row.resourceType] || 'Manual target'));
     const context = el('td'); context.append(el('span', 'customer-name', row.subscription || 'Unassigned'), el('span', 'resource-group', row.resourceGroup || '—'));
-    const stack = row.stack || 'both', showPhp = stack !== 'nginx', showNginx = stack !== 'php' || row.nginx === 'yes' || row.nginx === 'probable';
+    const stack = row.stack || 'both', showNem = stack === 'nemesiis', showTv = stack === 'teamviewer', showPhp = stack === 'php' || stack === 'both', showNginx = !showTv && !showNem && (stack !== 'php' || row.nginx === 'yes' || row.nginx === 'probable');
     const runtime = el('td');
+    if (showNem) runtime.append(el('span', 'runtime-version', row.nemesiis === 'yes' ? '.NET ' + (row.systemWebVersion || row.systemWeb2Version) : '.NET Framework not found'), el('span', 'signal-label', 'IIS ' + (row.iisState || 'unknown')));
+    if (showTv) runtime.append(el('span', 'runtime-version', row.teamviewer === 'yes' || row.teamviewer === 'probable' ? 'TeamViewer ' + (row.teamviewerVersion || 'version unknown') : 'TeamViewer not found'));
     if (showPhp) runtime.append(el('span', 'runtime-version', row.phpVersion ? 'PHP ' + row.phpVersion : row.php === 'unknown' ? 'PHP unknown' : 'PHP version hidden'));
     if (showNginx) runtime.append(el('span', 'runtime-version', row.nginx === 'unknown' || !row.nginx ? 'NGINX not detected' : 'NGINX ' + (row.nginxVersion || 'version hidden') + (row.http2 === 'yes' ? ' · HTTP/2' : '')));
     runtime.append(el('span', 'signal-label', showPhp && row.wordpress !== 'unknown' && row.wordpress ? 'WordPress' + (row.wordpressVersion ? ' ' + row.wordpressVersion : ' signals') : row.reachable === 'yes' ? 'HTTP ' + row.httpStatus : row.tcpOpen === 'yes' ? 'Open TCP / no HTTP' : 'No HTTP response'));
     if (guest) runtime.querySelector('.signal-label').textContent = (row.guestSource || 'Guest check') + ' · ' + row.guestStatus;
+    if (guest && row.exposure) { const names = {internet_exposed: '⚠ Internet-exposed' + (row.exposedPorts ? ' · TCP ' + row.exposedPorts : ''), public_restricted: 'Public IP · restricted sources', public_no_inbound: 'Public IP · no inbound allowed', behind_load_balancer: 'Behind load balancer · verify', private: 'Private · no public path', unknown: 'Exposure unknown'}; runtime.append(el('span', 'signal-label exposure-' + row.exposure, names[row.exposure] || row.exposure)); }
     const assessment = el('td');
     if (showPhp) { assessment.append(el('span', 'risk-badge ' + row.riskLevel, (showNginx ? 'PHP · ' : '') + (labels[row.assessment] || 'Undetermined'))); if (row.cves) assessment.append(el('span', 'cve-label', row.cves)); }
     if (showNginx && (row.nginx === 'yes' || row.nginx === 'probable')) { assessment.append(el('span', 'risk-badge ' + row.nginxRiskLevel, (showPhp ? 'NGINX · ' : '') + (labels[row.nginxAssessment] || 'Undetermined'))); if (row.nginxCves) assessment.append(el('span', 'cve-label', row.nginxCves)); }
-    else if (!showPhp) assessment.append(el('span', 'risk-badge info', 'No NGINX signal'));
+    else if (!showPhp && !showTv && !showNem) assessment.append(el('span', 'risk-badge info', 'No NGINX signal'));
+    if (showNem) { if (row.nemesiis === 'yes') { assessment.append(el('span', 'risk-badge ' + row.nemesiisRiskLevel, labels[row.nemesiisAssessment] || 'Undetermined')); if (row.nemesiisCves) assessment.append(el('span', 'cve-label', row.nemesiisCves)); } else assessment.append(el('span', 'risk-badge info', '.NET Framework not found')); }
+    if (showTv) { if (row.teamviewer === 'yes' || row.teamviewer === 'probable') { assessment.append(el('span', 'risk-badge ' + row.teamviewerRiskLevel, labels[row.teamviewerAssessment] || 'Undetermined')); if (row.teamviewerCves) assessment.append(el('span', 'cve-label', row.teamviewerCves)); } else assessment.append(el('span', 'risk-badge info', 'TeamViewer not found')); }
     const action = el('td'); const button = el('button', 'inspect', '↗'); button.type = 'button'; button.setAttribute('aria-label', 'Inspect ' + (row.vm || row.app || row.target)); button.addEventListener('click', () => showDetails(row)); action.append(button);
     tr.append(service, context, runtime, assessment, action); body.append(tr);
   });
@@ -141,11 +169,14 @@ function showDetails(row) {
   $('detail-title').textContent = row.vm || row.app || row.hostname || row.target;
   const content = $('detail-content'); content.replaceChildren(el('span', 'risk-badge ' + row.riskLevel, labels[row.assessment] || 'Undetermined'));
   const grid = el('dl', 'detail-grid');
-  for (const [label, value] of [['Resource type', resourceLabels[row.resourceType]], ['OS', row.os], ['Subscription', row.subscription], ['Resource group', row.resourceGroup], ['Endpoint', row.finalUrl || row.url], ['PHP version evidence', row.phpVersions || row.phpVersion], ['WordPress', row.wordpressVersion || row.wordpress], ['Configured PHP', row.configuredPhpVersion], ['Server', row.server], ['HTTP status', row.httpStatus], ['Guest status', row.guestStatus], ['Guest source', row.guestSource], ['Installed binary', row.guestPath], ['Package', row.guestPackage], ['Vendor package version', row.guestPackageVersion], ['PHP process observed', row.guestProcessObserved], ['Script SHA-256', row.guestScriptSha256], ['PHP support', row.phpSupport], ['NGINX version evidence', row.nginxVersion], ['HTTP/2 negotiated', row.http2], ['Rules reviewed', row.advisoryReviewedAt]]) { if (value) grid.append(el('dt', '', label), el('dd', '', value)); }
+  for (const [label, value] of [['Resource type', resourceLabels[row.resourceType]], ['OS', row.os], ['Subscription', row.subscription], ['Resource group', row.resourceGroup], ['Endpoint', row.finalUrl || row.url], ['PHP version evidence', row.phpVersions || row.phpVersion], ['WordPress', row.wordpressVersion || row.wordpress], ['Configured PHP', row.configuredPhpVersion], ['Server', row.server], ['HTTP status', row.httpStatus], ['Guest status', row.guestStatus], ['Guest source', row.guestSource], ['Installed binary', row.guestPath], ['Package', row.guestPackage], ['Vendor package version', row.guestPackageVersion], ['PHP process observed', row.guestProcessObserved], ['Script SHA-256', row.guestScriptSha256], ['PHP support', row.phpSupport], ['NGINX version evidence', row.nginxVersion], ['TeamViewer version', row.teamviewerVersion], ['System.Web.dll (.NET 4.x)', row.systemWebVersion], ['System.Web.dll (.NET 3.5)', row.systemWeb2Version], ['IIS service', row.iisState], ['Windows build', row.osBuild], ['HTTP/2 negotiated', row.http2], ['Rules reviewed', row.advisoryReviewedAt]]) { if (value) grid.append(el('dt', '', label), el('dd', '', value)); }
   content.append(grid);
-  if (row.stack !== 'nginx') { section(content, 'Version assessment', row.assessmentBasis); section(content, 'Recommended action', row.remediation); }
+  if (row.stack === 'php' || row.stack === 'both' || !row.stack) { section(content, 'Version assessment', row.assessmentBasis); section(content, 'Recommended action', row.remediation); }
+  if (row.exposure) section(content, 'Network exposure (potential)', row.exposureBasis + (row.publicIps ? ' Public IP: ' + row.publicIps + '.' : ''));
+  if (row.nemesiis === 'yes' || row.nemesiis === 'probable') { section(content, 'IIS and ASP.NET evidence', ['ASP.NET registered: ' + (row.aspnetEnabled || 'unknown'), 'Application pools (managed/total): ' + (row.appPools || 'unknown'), 'Bindings: ' + (row.iisBindings || 'none observed'), 'Pending reboot: ' + (row.pendingReboot || 'unknown'), 'Fix KBs installed: ' + (row.fixKbsInstalled || 'none of the tracked KBs')].join(' · ')); section(content, 'NemesIIS assessment', row.nemesiisBasis); section(content, 'NemesIIS recommended action', row.nemesiisRemediation); }
+  if (row.teamviewer === 'yes' || row.teamviewer === 'probable') { section(content, 'TeamViewer assessment', row.teamviewerBasis); section(content, 'TeamViewer recommended action', row.teamviewerRemediation); }
   if (row.nginx === 'yes' || row.nginx === 'probable') { section(content, 'NGINX assessment', row.nginxBasis); section(content, 'NGINX recommended action', row.nginxRemediation); } section(content, 'Detection evidence', row.evidence || 'No explicit technology signature was collected.'); if (row.note) section(content, 'Connection notes', row.note);
-  if (row.cves || row.nginxCves) { const group = section(content, 'Official advisories', 'Review the vendor guidance and verify applicability to the deployed runtime.'); for (const item of [...(state.catalog?.advisories || []), ...(state.catalog?.nginx?.advisories || [])]) if ((row.cves + ' ' + row.nginxCves).includes(item.id)) group.append(safeLink(item.url, item.id + ' ↗'), el('br')); }
+  if (row.cves || row.nginxCves || row.teamviewerCves || row.nemesiisCves) { const group = section(content, 'Official advisories', 'Review the vendor guidance and verify applicability to the deployed runtime.'); for (const item of [...(state.catalog?.advisories || []), ...(state.catalog?.nginx?.advisories || [])]) if ((row.cves + ' ' + row.nginxCves).includes(item.id)) group.append(safeLink(item.url, item.id + ' ↗'), el('br')); }
   if (row.resourceId?.startsWith('/subscriptions/')) { const group = section(content, 'Azure resource', row.resourceId); group.append(safeLink('https://portal.azure.com/#resource' + row.resourceId, 'Open resource in Azure Portal ↗')); }
   $('detail-dialog').showModal();
 }
@@ -157,6 +188,17 @@ function showAdvisories() {
     content.append(el('h3', '', 'NGINX HTTP/2'), el('p', 'muted', nginx.scope));
     for (const item of nginx.advisories) { const card = el('article', 'advisory-card'); card.append(el('span', 'risk-badge critical', item.id + ' · Critical · CVSS ' + item.cvss), el('h3', '', item.title), el('p', '', item.condition)); const versions = el('div', 'patch-grid'); for (const fixed of Object.values(item.fixed)) versions.append(el('span', '', fixed)); card.append(versions, el('p', '', 'Affected: ' + item.ranges.map(range => range.join('–')).join(', ') + ' · Catalog reviewed ' + nginx.reviewed_at), safeLink(item.url, 'Read F5 advisory ↗')); content.append(card); }
   }
+  const teamviewer = state.catalog?.teamviewer;
+  if (teamviewer) {
+    content.append(el('h3', '', 'TeamViewer (Windows)'), el('p', 'muted', teamviewer.scope), el('p', 'muted', teamviewer.note));
+    for (const item of teamviewer.advisories) { const card = el('article', 'advisory-card'); card.append(el('span', 'risk-badge ' + (item.severity === 'critical' ? 'critical' : 'high'), item.id + ' · ' + (item.severity === 'critical' ? 'Critical' : 'Important') + ' · CVSS ' + item.cvss), el('h3', '', item.title), el('p', '', item.cves.map(cve => cve.id).join(', '))); const versions = el('div', 'patch-grid'); for (const fixed of Object.values(item.fixed)) versions.append(el('span', '', fixed)); card.append(versions, el('p', '', 'Published ' + item.published + ' · Catalog reviewed ' + teamviewer.reviewed_at), safeLink(item.url, 'Read TeamViewer bulletin ↗')); content.append(card); }
+  }
+  const nemesiis = state.catalog?.nemesiis;
+  if (nemesiis) {
+    const item = nemesiis.advisory, card = el('article', 'advisory-card');
+    content.append(el('h3', '', 'NemesIIS (IIS / .NET Framework)'), el('p', 'muted', nemesiis.scope), el('p', 'muted', nemesiis.note));
+    card.append(el('span', 'risk-badge critical', item.id + ' · Critical · CVSS ' + item.cvss), el('h3', '', item.title), el('p', '', nemesiis.no_fix_listed)); const versions = el('div', 'patch-grid'); for (const group of Object.values(nemesiis.fixed)) for (const fixed of Object.values(group)) versions.append(el('span', '', fixed)); card.append(versions, el('p', '', 'Published ' + item.published + ' · Catalog reviewed ' + nemesiis.reviewed_at), safeLink(item.url, 'Read Microsoft advisory ↗')); content.append(card);
+  }
   section(content, 'How findings are assessed', 'A PHP header version can match an upstream advisory range. This does not prove exploitability, establish a vendor backport status, or identify every vulnerability. Unknown runtime versions remain verification tasks. Configuration values are reported separately.');
   $('advisory-dialog').showModal();
 }
@@ -165,7 +207,7 @@ function updateSource() {
   const mode = $('source-mode').value, guest = mode === 'guest';
   const scope = $('guest-scope').value, allVms = scope !== 'vms', allSubscriptions = scope === 'all_subscriptions';
   $('azure-fields').hidden = mode !== 'azure' && !(guest && !allVms); $('target-fields').hidden = mode !== 'targets'; $('inventory-fields').hidden = mode !== 'inventory';
-  $('guest-fields').hidden = !guest; $('stack').disabled = guest; $('stack-hint').hidden = !guest; $('guest-vm-ids').required = guest && !allVms;
+  $('guest-fields').hidden = !guest; $('stack').disabled = guest; $('stack-hint').hidden = !guest; $('teamviewer-hint').hidden = !(guest && $('guest-inspect').value === 'teamviewer'); $('nemesiis-hint').hidden = !(guest && $('guest-inspect').value === 'nemesiis'); $('guest-vm-ids').required = guest && !allVms;
   $('guest-subscription-fields').hidden = scope !== 'subscription'; $('guest-selected-fields').hidden = allVms;
   $('guest-all-subscriptions-fields').hidden = !allSubscriptions;
   $('guest-subscription').required = guest && scope === 'subscription';
@@ -196,7 +238,7 @@ $('retry-guest').addEventListener('click', async event => {
   const button = event.currentTarget; button.disabled = true;
   try {
     const source = state.jobs.find(job => job.id === state.selected);
-    const job = await api('/api/scans', {method:'POST', body:JSON.stringify({mode:'guest', name:('Retry · ' + (source?.config.name || 'VM guest scan')).slice(0,100), guest_retry_scan:state.selected, guest_timeout:source?.config.guest_timeout || 180})});
+    const job = await api('/api/scans', {method:'POST', body:JSON.stringify({mode:'guest', name:('Retry · ' + (source?.config.name || 'VM guest scan')).slice(0,100), guest_retry_scan:state.selected, guest_timeout:source?.config.guest_timeout || 180, guest_workers:source?.config.guest_workers || 5})});
     state.selected = job.id; state.offset = 0; state.lastState = ''; await refresh(true);
     toast('Retry queued. Only failed or unsubmitted VMs are targeted; the original report is preserved.');
   } catch (error) { toast(error.message); } finally { button.disabled = false; }
@@ -204,7 +246,7 @@ $('retry-guest').addEventListener('click', async event => {
 $('load-logs').addEventListener('click', async () => { if (!state.selected) return; try { const data = await api('/api/scans/' + state.selected + '/logs'); $('scan-log').textContent = data.text || 'No log output yet.'; $('scan-log').hidden = false; } catch (error) { toast(error.message); } });
 for (const format of ['html','csv']) $('download-' + format).addEventListener('click', async () => { if (!state.selected) return; try { const blob = await api('/api/scans/' + state.selected + '/export/' + format, {download:true}); const url = URL.createObjectURL(blob); const link = el('a'); link.href = url; link.download = 'azure-php-scout-' + state.selected.slice(0,8) + '.' + format; link.click(); setTimeout(() => URL.revokeObjectURL(url), 1000); } catch (error) { toast(error.message); } });
 $('source-mode').addEventListener('change', updateSource); $('port-profile').addEventListener('change', updateProfile);
-$('guest-scope').addEventListener('change', updateSource);
+$('guest-scope').addEventListener('change', updateSource); $('guest-inspect').addEventListener('change', updateSource);
 $('guest-subscription').addEventListener('input', () => { $('vm-list').hidden = true; });
 $('load-guest-subscriptions').addEventListener('click', async event => {
   const button = event.currentTarget, status = $('guest-subscription-status'); button.disabled = true; status.textContent = 'Checking Azure CLI session…';
@@ -254,7 +296,7 @@ $('scan-form').addEventListener('submit', async event => {
       if (form.get('guest_scope') === 'all_subscriptions') config.guest_all_subscriptions = true;
       else if (allVms) config.guest_subscription = form.get('guest_subscription').trim();
       else config.vm_ids = form.get('vm_ids').split(/[\s,;]+/).filter(Boolean);
-      config.guest_timeout = Number(form.get('guest_timeout'));
+      config.guest_timeout = Number(form.get('guest_timeout')); config.guest_workers = Number(form.get('guest_workers')) || 5; config.guest_inspect = form.get('guest_inspect') || 'php';
     }
     for (const key of ['timeout','workers','port_rate','port_workers']) config[key] = Number(form.get(key));
     for (const key of ['running_only','no_probes','verify_tls']) config[key] = form.has(key);

@@ -4,6 +4,7 @@ import base64
 import binascii
 from collections import defaultdict
 import csv
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 import hashlib
 from importlib.resources import files
@@ -17,7 +18,8 @@ import tempfile
 import threading
 from uuid import UUID
 
-from .advisories import enrich, parse_version
+from .advisories import enrich, parse_file_version, parse_teamviewer_version, parse_version
+from .exposure import ExposureMap
 from .inventory import az_json, graph_resources, resource_records
 from .report import csv_cell, write_html_report
 from .snapshots import replace_snapshot
@@ -33,6 +35,14 @@ VM_QUERY = """Resources
 | order by id asc"""
 COMMANDS = {"Linux": ("RunShellScript", "inspect-linux.sh"),
             "Windows": ("RunPowerShellScript", "inspect-windows.ps1")}
+TEAMVIEWER_COMMANDS = {"Windows": ("RunPowerShellScript", "inspect-teamviewer-windows.ps1")}
+NEMESIIS_COMMANDS = {"Windows": ("RunPowerShellScript", "inspect-nemesiis-windows.ps1")}
+INSPECTIONS = ("php", "teamviewer", "nemesiis")
+INSPECTION_NAMES = {"teamviewer": "TeamViewer", "nemesiis": "NemesIIS (IIS / .NET Framework)"}
+
+
+def scope_note(inspection):
+    return "{} inspection supports Windows VMs only; no command submitted.".format(INSPECTION_NAMES.get(inspection, inspection))
 RETRY_STATUSES = {"failed", "timeout", "cancelled", "not_submitted"}
 
 
@@ -189,8 +199,14 @@ def all_subscription_vms(*, runner=az_json, stop=None, progress=None, updated=No
     return result
 
 
-def script_info(os_name):
-    command, filename = COMMANDS[os_name]
+def commands_for(inspection):
+    if inspection not in INSPECTIONS:
+        raise ValueError("Inspection must be one of: " + ", ".join(INSPECTIONS))
+    return {"teamviewer": TEAMVIEWER_COMMANDS, "nemesiis": NEMESIIS_COMMANDS}.get(inspection, COMMANDS)
+
+
+def script_info(os_name, inspection="php"):
+    command, filename = commands_for(inspection)[os_name]
     resource = files("azure_php_scout").joinpath("scripts/" + filename)
     content = resource.read_bytes()
     return dict(commandId=command, filename=filename, sha256=hashlib.sha256(content).hexdigest(),
@@ -256,6 +272,118 @@ def parse_output(result, expected_os):
                 packageTool=metadata["PACKAGES"], scriptSha256=result.get("_scoutScriptSha256"))
 
 
+def parse_teamviewer_output(result):
+    """Require a complete frame; Azure only returns the last 4,096 output bytes."""
+    components = result.get("value") if isinstance(result, dict) else None
+    if not isinstance(components, list) or not components:
+        raise ValueError("Run Command returned no status/output")
+    messages = []
+    for component in components:
+        if not isinstance(component, dict):
+            raise ValueError("Invalid Run Command status component")
+        code = str(component.get("code", "")).lower()
+        if code.endswith("/failed") or str(component.get("level", "")).lower() == "error":
+            raise ValueError("Azure reported a failed guest command; inspect VM agent status and permissions")
+        if "stderr" not in code:
+            messages.append(str(component.get("message", "")))
+    output = "\n".join(messages)
+    begin, end = "SCOUT_TEAMVIEWER_BEGIN_V1", "SCOUT_TEAMVIEWER_END_V1"
+    if output.count(begin) != 1 or output.count(end) != 1:
+        raise ValueError("Guest output is missing its complete frame; it may be truncated or the script failed")
+    body = output.split(begin, 1)[1].split(end, 1)[0]
+    if len(body.encode("utf-8")) > 4096:
+        raise ValueError("Guest output exceeds the supported output budget")
+    installs, metadata = [], {}
+    for line in body.strip().splitlines():
+        parts = line.strip().split("|")
+        kind = parts[0]
+        if kind == "INSTALL" and len(parts) == 5:
+            if not parse_teamviewer_version(parts[1]) or parts[4] not in ("registry", "file_metadata"):
+                raise ValueError("Unrecognized TeamViewer version/source in guest output")
+            installs.append(dict(version=parts[1], name=_decode(parts[2], 96), path=_decode(parts[3], 160), source=parts[4]))
+        elif kind in ("OS", "SERVICE", "PROCESS", "BINARY_ERRORS", "LIMIT") and len(parts) == 2:
+            if kind in metadata:
+                raise ValueError("Duplicate guest inventory metadata")
+            metadata[kind] = parts[1]
+        else:
+            raise ValueError("Unrecognized guest inventory output")
+    if (set(metadata) != {"OS", "SERVICE", "PROCESS", "BINARY_ERRORS", "LIMIT"} or metadata["OS"] != "Windows"
+            or metadata["SERVICE"] not in ("running", "stopped", "absent", "unknown")
+            or metadata["PROCESS"] not in ("yes", "no", "unknown") or metadata["LIMIT"] not in ("yes", "no")
+            or not metadata["BINARY_ERRORS"].isdigit() or len(installs) > 8):
+        raise ValueError("Guest inventory is incomplete or does not match the VM operating system")
+    return dict(installs=installs, service=metadata["SERVICE"], process=metadata["PROCESS"],
+                limited=metadata["LIMIT"] == "yes", binaryErrors=int(metadata["BINARY_ERRORS"]),
+                scriptSha256=result.get("_scoutScriptSha256"))
+
+
+def parse_nemesiis_output(result):
+    """Require a complete frame; Azure only returns the last 4,096 output bytes."""
+    components = result.get("value") if isinstance(result, dict) else None
+    if not isinstance(components, list) or not components:
+        raise ValueError("Run Command returned no status/output")
+    messages = []
+    for component in components:
+        if not isinstance(component, dict):
+            raise ValueError("Invalid Run Command status component")
+        code = str(component.get("code", "")).lower()
+        if code.endswith("/failed") or str(component.get("level", "")).lower() == "error":
+            raise ValueError("Azure reported a failed guest command; inspect VM agent status and permissions")
+        if "stderr" not in code:
+            messages.append(str(component.get("message", "")))
+    output = "\n".join(messages)
+    begin, end = "SCOUT_NEMESIIS_BEGIN_V1", "SCOUT_NEMESIIS_END_V1"
+    if output.count(begin) != 1 or output.count(end) != 1:
+        raise ValueError("Guest output is missing its complete frame; it may be truncated or the script failed")
+    body = output.split(begin, 1)[1].split(end, 1)[0]
+    if len(body.encode("utf-8")) > 4096:
+        raise ValueError("Guest output exceeds the supported output budget")
+    files_found, metadata, bindings = [], {}, []
+    for line in body.strip().splitlines():
+        parts = line.strip().split("|")
+        kind = parts[0]
+        if kind == "BIND" and len(parts) == 4:
+            if parts[1] not in ("http", "https") or not parts[2].isdigit() or not 1 <= int(parts[2]) <= 65535 or parts[3] not in ("all", "local", "none") or len(bindings) >= 8:
+                raise ValueError("Invalid IIS binding in guest output")
+            bindings.append(dict(protocol=parts[1], port=int(parts[2]), listening=parts[3]))
+        elif kind == "POOLS" and len(parts) == 3:
+            if kind in metadata or not (parts[1].isdigit() and parts[2].isdigit()):
+                raise ValueError("Invalid application pool counts in guest output")
+            metadata[kind] = (int(parts[1]), int(parts[2]))
+        elif kind == "ASPNET" and len(parts) == 2 or kind == "PENDING_REBOOT" and len(parts) == 2:
+            if kind in metadata or parts[1] not in (("yes", "no", "unknown") if kind == "ASPNET" else ("yes", "no")):
+                raise ValueError("Invalid ASP.NET or reboot marker in guest output")
+            metadata[kind] = parts[1]
+        elif kind == "HOTFIX" and len(parts) == 2:
+            if kind in metadata or not re.fullmatch(r"(KB\d{6,8}(,KB\d{6,8}){0,15})?", parts[1]):
+                raise ValueError("Invalid hotfix list in guest output")
+            metadata[kind] = parts[1]
+        elif kind == "SYSWEB" and len(parts) == 4:
+            if parts[1] not in ("v4", "v2") or not parse_file_version(parts[2]):
+                raise ValueError("Unrecognized System.Web.dll version in guest output")
+            files_found.append(dict(track=parts[1], version=parts[2], path=_decode(parts[3], 160)))
+        elif kind == "NET4" and len(parts) == 3:
+            if kind in metadata or not parts[1].isdigit() or not re.fullmatch(r"[\d.]{1,24}|none", parts[2]):
+                raise ValueError("Invalid .NET Framework registry values in guest output")
+            metadata[kind] = (parts[1], parts[2])
+        elif kind in ("OS", "OSBUILD", "IIS", "BINARY_ERRORS", "LIMIT") and len(parts) == 2:
+            if kind in metadata:
+                raise ValueError("Duplicate guest inventory metadata")
+            metadata[kind] = parts[1]
+        else:
+            raise ValueError("Unrecognized guest inventory output")
+    optional = {"ASPNET", "POOLS", "PENDING_REBOOT", "HOTFIX"}
+    if (not {"OS", "OSBUILD", "IIS", "NET4", "BINARY_ERRORS", "LIMIT"} <= set(metadata) or set(metadata) - optional != {"OS", "OSBUILD", "IIS", "NET4", "BINARY_ERRORS", "LIMIT"} or metadata["OS"] != "Windows"
+            or not re.fullmatch(r"\d+\.\d+\.\d+", metadata["OSBUILD"]) or metadata["IIS"] not in ("running", "stopped", "absent", "unknown")
+            or metadata["LIMIT"] not in ("yes", "no") or not metadata["BINARY_ERRORS"].isdigit() or len(files_found) > 4):
+        raise ValueError("Guest inventory is incomplete or does not match the VM operating system")
+    return dict(files=files_found, iis=metadata["IIS"], osBuild=metadata["OSBUILD"], net4Release=metadata["NET4"][0],
+                net4Version=metadata["NET4"][1], aspnet=metadata.get("ASPNET", "unknown"), bindings=bindings,
+                managedPools=(metadata.get("POOLS") or (None, None))[0], totalPools=(metadata.get("POOLS") or (None, None))[1],
+                pendingReboot=metadata.get("PENDING_REBOOT", "unknown"), hotfixes=metadata.get("HOTFIX", ""), limited=metadata["LIMIT"] == "yes", binaryErrors=int(metadata["BINARY_ERRORS"]),
+                scriptSha256=result.get("_scoutScriptSha256"))
+
+
 class GuestCommandError(RuntimeError):
     def __init__(self, message, *, remote_may_continue=False, status="failed"):
         super().__init__(message)
@@ -264,11 +392,11 @@ class GuestCommandError(RuntimeError):
         self.script_sha256 = None
 
 
-def invoke(resource_id, os_name, timeout, stop):
+def invoke(resource_id, os_name, timeout, stop, inspection="php"):
     """No shell, caller-supplied scripts, credential arguments, or automatic retries."""
     if stop.is_set():
         raise GuestCommandError("Cancelled before Run Command was submitted", status="cancelled")
-    command, filename = COMMANDS[os_name]
+    command, filename = commands_for(inspection)[os_name]
     resource = files("azure_php_scout").joinpath("scripts/" + filename)
     snapshot = resource.read_bytes()
     script_hash = hashlib.sha256(snapshot).hexdigest()
@@ -352,7 +480,65 @@ def result_rows(resource_id, vm, output):
     return rows
 
 
-def inspect_vm(resource_id, *, timeout, stop, runner=az_json, invoker=invoke, progress=None):
+def teamviewer_rows(resource_id, vm, output):
+    base = base_row(resource_id, vm)
+    partial = output["limited"] or output["binaryErrors"] > 0 or output["process"] == "unknown" or output["service"] == "unknown"
+    limitations = ("Bounded Windows inventory of installer records, the TeamViewer service/processes and default install folders; "
+                   "portable or Quick Support copies in user folders and per-user installs are not searched. Installed file versions do not prove the version currently running.")
+    if output["limited"]:
+        limitations += " Output/candidate limit reached."
+    if output["binaryErrors"]:
+        limitations += " {} version checks could not complete.".format(output["binaryErrors"])
+    base.update(stack="teamviewer", guestStatus="incomplete" if partial else "checked", guestProcessObserved=output["process"],
+                guestCoverage=limitations, note=limitations,
+                guestScriptSha256=output.get("scriptSha256") or script_info("Windows", "teamviewer")["sha256"])
+    versions = {}
+    for item in output["installs"]:
+        versions.setdefault(item["version"], []).append(item)
+    rows = []
+    for version, items in versions.items():
+        sources = "+".join(dict.fromkeys(item["source"] for item in items))
+        path = next((item["path"] for item in items if item["path"]), "")
+        name = items[0]["name"]
+        rows.append(enrich(dict(base, teamviewer="yes", teamviewerVersion=version, guestSource=sources, guestPath=path, guestPackage=name,
+                                evidence="Guest {}: {} reports TeamViewer {}; service {}".format(sources, name, version, output["service"]))))
+    if not rows:
+        rows.append(enrich(dict(base, teamviewer="probable" if output["process"] == "yes" or output["service"] in ("running", "stopped") else "unknown",
+                                evidence=("TeamViewer service or process observed without a usable version." if output["process"] == "yes" or output["service"] in ("running", "stopped")
+                                          else "No TeamViewer installation found in the inspected locations. This is not proof that TeamViewer is absent."))))
+    return rows
+
+
+def nemesiis_rows(resource_id, vm, output):
+    base = base_row(resource_id, vm)
+    partial = output["limited"] or output["binaryErrors"] > 0 or output["iis"] == "unknown"
+    limitations = ("Reads System.Web.dll file versions from the default .NET Framework folders, the .NET 4.x registry release, the IIS service state, "
+                   "ASP.NET module registration, IIS site bindings and listening ports, a pending-reboot flag and the CVE-2026-142748 fix KBs. "
+                   "It does not inspect individual application code or web.config files.")
+    if output["binaryErrors"]:
+        limitations += " {} version checks could not complete.".format(output["binaryErrors"])
+    base.update(stack="nemesiis", guestStatus="incomplete" if partial else "checked", guestCoverage=limitations, note=limitations,
+                guestScriptSha256=output.get("scriptSha256") or script_info("Windows", "nemesiis")["sha256"],
+                iisState=output["iis"], osBuild=output["osBuild"], netFrameworkRelease=output["net4Release"],
+                aspnetEnabled=output["aspnet"], iisBindings=",".join("{}:{}:{}".format(item["protocol"], item["port"], item["listening"]) for item in output["bindings"]),
+                appPools="" if output["managedPools"] is None else "{}/{}".format(output["managedPools"], output["totalPools"]),
+                pendingReboot=output["pendingReboot"], fixKbsInstalled=output["hotfixes"])
+    best = {}
+    for item in output["files"]:
+        # Keep the lowest build of a track (64-bit and 32-bit copies) so a stale copy is not hidden.
+        current = best.get(item["track"])
+        if current is None or parse_file_version(item["version"]) < parse_file_version(current["version"]):
+            best[item["track"]] = item
+    if not best:
+        return [enrich(dict(base, nemesiis="unknown", evidence="No System.Web.dll was found in the default .NET Framework folders. This is not proof that the framework is absent."))]
+    fields = dict(nemesiis="yes", systemWebVersion=best.get("v4", {}).get("version", ""), systemWeb2Version=best.get("v2", {}).get("version", ""),
+                  guestSource="file_metadata", guestPath=(best.get("v4") or best["v2"])["path"])
+    fields["evidence"] = "Guest file_metadata: System.Web.dll {}; IIS {}; Windows build {}".format(
+        ", ".join("{} {}".format(item["track"], item["version"]) for item in best.values()), output["iis"], output["osBuild"])
+    return [enrich(dict(base, **fields))]
+
+
+def inspect_vm(resource_id, *, timeout, stop, runner=az_json, invoker=invoke, progress=None, inspection="php"):
     def stage(name):
         if progress:
             progress(name)
@@ -362,8 +548,10 @@ def inspect_vm(resource_id, *, timeout, stop, runner=az_json, invoker=invoke, pr
     stage("vm_metadata")
     vm = read(["vm", "show", *args])
     row = base_row(resource_id, vm)
-    if row["os"] not in COMMANDS:
-        return [enrich(dict(row, guestStatus="skipped", note="Unsupported or unknown VM OS; no command submitted."))], False
+    if row["os"] not in commands_for(inspection):
+        note = (scope_note(inspection) if inspection != "php" and row["os"] in COMMANDS
+                else "Unsupported or unknown VM OS; no command submitted.")
+        return [enrich(dict(row, guestStatus="skipped", note=note))], False
     stage("agent_readiness")
     view = read(["vm", "get-instance-view", *args])
     view = view.get("instanceView") or view
@@ -375,6 +563,11 @@ def inspect_vm(resource_id, *, timeout, stop, runner=az_json, invoker=invoke, pr
         return [enrich(dict(row, guestStatus="cancelled", note="Cancelled before guest command submission."))], False
     try:
         stage("run_command")
+        if inspection != "php":
+            response = invoker(resource_id, row["os"], timeout, stop, inspection=inspection)
+            if inspection == "nemesiis":
+                return nemesiis_rows(resource_id, vm, parse_nemesiis_output(response)), False
+            return teamviewer_rows(resource_id, vm, parse_teamviewer_output(response)), False
         response = invoker(resource_id, row["os"], timeout, stop)
         return result_rows(resource_id, vm, parse_output(response, row["os"])), False
     except GuestCommandError as exc:
@@ -383,8 +576,80 @@ def inspect_vm(resource_id, *, timeout, stop, runner=az_json, invoker=invoke, pr
         return [enrich(dict(row, guestStatus="failed", note=str(exc)))], False
 
 
+def classify_reason(note):
+    """Short, groupable reason for a VM that was not (fully) inspected."""
+    text_ = str(note or "").strip()
+    lowered = text_.casefold()
+    if "aadsts53003" in lowered or "conditional access" in lowered:
+        return "Blocked by Conditional Access (AADSTS53003): sign in from a compliant device with az login --tenant <id>"
+    match = re.search(r"subscription state is (\w+)", lowered)
+    if match:
+        return "Subscription is {}".format(match.group(1))
+    if authentication_required(text_):
+        return "Azure sign-in required or token expired for this tenant"
+    if "discovery failed" in lowered:
+        return "VM discovery failed for this subscription"
+    if "ready azure vm agent" in lowered:
+        return "VM stopped or deallocated, or the Azure VM Agent is not ready"
+    if "authorizationfailed" in lowered or "does not have authorization" in lowered or "not authorized" in lowered:
+        return "No permission to run commands on the VM (needs Run Command rights, for example Virtual Machine Contributor)"
+    if "timed out" in lowered or "timeout" in lowered:
+        return "Run Command timed out"
+    if "stopped before" in lowered or "cancelled" in lowered:
+        return "Scan was stopped before this VM was inspected"
+    if "output" in lowered and ("frame" in lowered or "budget" in lowered or "truncated" in lowered):
+        return "VM output could not be parsed (truncated or script failed)"
+    if "unsupported or unknown vm os" in lowered:
+        return "VM operating system unknown or unsupported"
+    return text_[:140] or "Unknown"
+
+
+def annotate_customers(rows, scope):
+    """Per-subscription ('customer') status and grouped reasons, plus overall counts."""
+    guest_scope = scope.get("guest") or {}
+    results = guest_scope.get("subscriptionResults")
+    if not results:
+        return
+    inspection = guest_scope.get("inspection", "php")
+    by_subscription = defaultdict(list)
+    for row in rows:
+        if row.get("evidenceSource") == "guest" and row.get("subscriptionId"):
+            by_subscription[row["subscriptionId"]].append(row)
+    totals = defaultdict(int)
+    for info in results:
+        items = by_subscription.get(info["id"], [])
+        checked = sum(item.get("guestStatus") in ("checked", "incomplete") for item in items)
+        not_applicable = sum(item.get("guestStatus") == "skipped" and item.get("note") == scope_note(inspection) for item in items)
+        reasons = defaultdict(int)
+        for item in items:
+            if item.get("guestStatus") in ("checked", "incomplete") or (item.get("guestStatus") == "skipped" and item.get("note") == scope_note(inspection)):
+                continue
+            reasons[classify_reason(item.get("note") or item.get("guestStatus"))] += 1
+        problems = sum(reasons.values())
+        discovery = info.get("discoveryStatus")
+        if str(info.get("state", "")).lower() != "enabled":
+            status, reasons = "not_scanned", {classify_reason("Subscription state is {}".format(info.get("state"))): 1}
+        elif discovery == "failed":
+            status, reasons = "not_scanned", {classify_reason(info.get("error") or "VM discovery failed"): 1}
+        elif discovery in ("pending", "running"):
+            status = "pending"
+        elif not info.get("requested"):
+            status = "no_vms"
+        elif len(items) < info["requested"]:
+            status = "in_progress" if items else "pending"
+        elif checked == 0:
+            status = "not_applicable" if not_applicable == len(items) else "not_scanned"
+        else:
+            status = "partial" if problems else "scanned"
+        info.update(status=status, notApplicable=not_applicable,
+                    reasons=[dict(reason=key, count=value) for key, value in sorted(reasons.items(), key=lambda pair: -pair[1])][:6])
+        totals[status] += 1
+    guest_scope["customerSummary"] = dict(totals, total=len(results))
+
+
 def save_results(destination, rows, scope):
     from .scanner import FIELDS
+    annotate_customers(rows, scope)
     destination = Path(destination)
     fields = list(dict.fromkeys(FIELDS + GUEST_FIELDS))
     temporary = destination.with_name("." + destination.name + ".tmp")
@@ -406,7 +671,8 @@ def save_results(destination, rows, scope):
     write_html_report(destination.with_suffix(".html"), rows, status=scope["scanStatus"], scope=scope)
 
 
-def run_guest(vm_ids, destination, *, subscription=None, all_subscriptions=False, retry_from=None, timeout=180, stop=None, runner=az_json, invoker=invoke, progress=None):
+def run_guest(vm_ids, destination, *, subscription=None, all_subscriptions=False, retry_from=None, timeout=180, stop=None, runner=az_json, invoker=invoke, progress=None, inspection="php", workers=1, exposure=False):
+    commands_for(inspection)
     retry_metadata = {}
     if retry_from is not None:
         if subscription is not None or all_subscriptions or vm_ids:
@@ -430,7 +696,7 @@ def run_guest(vm_ids, destination, *, subscription=None, all_subscriptions=False
     scope = dict(scanType="guest", source="Azure VM Run Command", resources=dict(vm=len(vm_ids)),
                  subscriptions=1 if subscription else len({item.split('/')[2] for item in vm_ids}), errors=[], skipped=[],
                  scanStatus="running", remoteMayContinue=False,
-                 guest=dict(scope="retry" if retry_from is not None else "all_subscriptions" if all_subscriptions else "subscription" if subscription else "vms", subscriptionId=subscription,
+                 guest=dict(inspection=inspection, scope="retry" if retry_from is not None else "all_subscriptions" if all_subscriptions else "subscription" if subscription else "vms", subscriptionId=subscription,
                             discoveryStatus="pending" if subscription or all_subscriptions else "not_required",
                             requested=len(vm_ids), checked=0, failed=0, skipped=0, completed=0, notSubmitted=0))
     if retry_from is not None:
@@ -485,56 +751,98 @@ def run_guest(vm_ids, destination, *, subscription=None, all_subscriptions=False
             save_results(destination, rows, scope)
             return 130 if stop.is_set() else 1
         save_results(destination, rows, scope)
-    for resource_id in vm_ids:
-        if stop.is_set() or scope["guest"].get("authenticationRequired"):
-            rows.append(enrich(dict(base_row(resource_id, machines.get(resource_id.casefold())),
-                                    guestStatus="not_submitted", note="Azure CLI sign-in required; no command submitted." if scope["guest"].get("authenticationRequired") else "Inspection stopped before this VM was submitted.")))
-            scope["guest"]["notSubmitted"] += 1
-            if resource_id.split("/")[2] in subscription_results:
-                subscription_results[resource_id.split("/")[2]]["notSubmitted"] += 1
-            continue
-        scope["guest"]["currentVm"] = resource_id
-        scope["guest"]["currentVmStartedAt"] = datetime.now(timezone.utc).isoformat()
+    network = None
+    if exposure and vm_ids and not stop.is_set():
         if progress:
-            progress("Guest inspection: {} / {}: {}".format(scope["guest"]["completed"] + 1, len(vm_ids), resource_id))
-        save_results(destination, rows, scope)
-        def stage_progress(stage):
-            scope["guest"].update(currentStage=stage, stageStartedAt=datetime.now(timezone.utc).isoformat())
-            save_results(destination, rows, scope)
+            progress("Reading public IPs and network security group rules for exposure checks")
+        network = ExposureMap.load(sorted({vm_id(item).split("/")[2] for item in vm_ids}), runner)
+        scope["exposure"] = dict(status="partial" if network.errors else "complete", errors=[item[:300] for item in network.errors[:5]])
+        if network.errors and progress:
+            progress("Exposure analysis incomplete: " + network.errors[0][:200])
+    lock = threading.RLock()
+    flight = {}
+
+    def handle(resource_id):
+        with lock:
+            scope["guest"].setdefault("inspectionStartedAt", datetime.now(timezone.utc).isoformat())
+            if stop.is_set() or scope["guest"].get("authenticationRequired"):
+                rows.append(enrich(dict(base_row(resource_id, machines.get(resource_id.casefold())), stack=inspection,
+                                        guestStatus="not_submitted", note="Azure CLI sign-in required; no command submitted." if scope["guest"].get("authenticationRequired") else "Inspection stopped before this VM was submitted.")))
+                scope["guest"]["notSubmitted"] += 1
+                if resource_id.split("/")[2] in subscription_results:
+                    subscription_results[resource_id.split("/")[2]]["notSubmitted"] += 1
+                return
+            scope["guest"]["currentVm"] = resource_id
+            scope["guest"]["currentVmStartedAt"] = datetime.now(timezone.utc).isoformat()
+            flight[resource_id] = dict(vm=resource_id.split("/")[-1], subscription=(machines.get(resource_id.casefold()) or {}).get("subscription") or resource_id.split("/")[2],
+                                       stage="starting", startedAt=scope["guest"]["currentVmStartedAt"])
+            scope["guest"]["inFlight"] = list(flight.values())
             if progress:
-                progress("VM stage: {}".format(stage))
+                progress("Guest inspection: started {} ({} of {} done)".format(resource_id, scope["guest"]["completed"], len(vm_ids)))
+            save_results(destination, rows, scope)
+
+        def stage_progress(stage):
+            with lock:
+                scope["guest"].update(currentStage=stage, stageStartedAt=datetime.now(timezone.utc).isoformat())
+                if resource_id in flight:
+                    flight[resource_id]["stage"] = stage
+                    scope["guest"]["inFlight"] = list(flight.values())
+                save_results(destination, rows, scope)
+                if progress:
+                    progress("VM stage: {}".format(stage))
+        machine_os = machines.get(resource_id.casefold(), {}).get("os")
         try:
-            findings, remote = inspect_vm(resource_id, timeout=timeout, stop=stop, runner=runner, invoker=invoker, progress=stage_progress)
+            if inspection != "php" and machine_os and machine_os != "Windows":
+                # The inventory already shows this is not a Windows VM: skip without Azure calls.
+                findings, remote = [enrich(dict(base_row(resource_id, machines.get(resource_id.casefold())), guestStatus="skipped", note=scope_note(inspection)))], False
+            else:
+                findings, remote = inspect_vm(resource_id, timeout=timeout, stop=stop, runner=runner, invoker=invoker, progress=stage_progress,
+                                              **({"inspection": inspection} if inspection != "php" else {}))
         except (RuntimeError, ValueError) as exc:
             findings, remote = [enrich(dict(base_row(resource_id, machines.get(resource_id.casefold())), guestStatus="cancelled" if stop.is_set() else "failed", note=str(exc)[:1000]))], False
-        for finding in findings:
-            machine = machines.get(resource_id.casefold(), {})
-            if machine.get("subscription"):
-                finding["subscription"] = machine["subscription"]
-        rows.extend(findings)
-        state = findings[0]["guestStatus"]
-        scope["guest"]["completed"] += 1
-        scope["guest"]["checked"] += state in ("checked", "incomplete")
-        scope["guest"]["skipped"] += state == "skipped"
-        scope["guest"]["failed"] += state not in ("checked", "incomplete", "skipped")
-        info = subscription_results.get(resource_id.split("/")[2])
-        if info is not None:
-            info["completed"] += 1
-            info["checked"] += state in ("checked", "incomplete")
-            info["skipped"] += state == "skipped"
-            info["failed"] += state not in ("checked", "incomplete", "skipped")
-        scope["remoteMayContinue"] |= remote
-        if state != "checked":
-            scope["errors"].append("{}: {}".format(resource_id, findings[0].get("note") or findings[0].get("guestCoverage") or state))
-        if state == "skipped":
-            scope["skipped"].append(dict(vm=findings[0]["vm"], resourceId=resource_id, reason=findings[0]["note"]))
-        if state == "failed" and authentication_required(findings[0].get("note", "")):
-            scope["guest"]["authenticationRequired"] = True
-            message = "Azure CLI sign-in is required. Run az login on the service host, then retry the remaining VMs. Further commands were not submitted."
-            scope["errors"].append(message)
-            if progress:
-                progress(message)
-        save_results(destination, rows, scope)
+        if network is not None:
+            for index, finding in enumerate(findings):
+                ports = [item.split(":")[1] for item in str(finding.get("iisBindings") or "").split(",") if item]
+                findings[index] = enrich(dict(finding, **network.describe(resource_id, ports)))
+        with lock:
+            flight.pop(resource_id, None)
+            scope["guest"]["inFlight"] = list(flight.values())
+            for finding in findings:
+                finding.setdefault("stack", inspection)
+                machine = machines.get(resource_id.casefold(), {})
+                if machine.get("subscription"):
+                    finding["subscription"] = machine["subscription"]
+            rows.extend(findings)
+            state = findings[0]["guestStatus"]
+            scope["guest"]["completed"] += 1
+            scope["guest"]["checked"] += state in ("checked", "incomplete")
+            scope["guest"]["skipped"] += state == "skipped"
+            scope["guest"]["failed"] += state not in ("checked", "incomplete", "skipped")
+            info = subscription_results.get(resource_id.split("/")[2])
+            if info is not None:
+                info["completed"] += 1
+                info["checked"] += state in ("checked", "incomplete")
+                info["skipped"] += state == "skipped"
+                info["failed"] += state not in ("checked", "incomplete", "skipped")
+            scope["remoteMayContinue"] |= remote
+            expected_skip = state == "skipped" and findings[0].get("note") == scope_note(inspection)
+            if state != "checked" and not expected_skip:
+                scope["errors"].append("{}: {}".format(resource_id, findings[0].get("note") or findings[0].get("guestCoverage") or state))
+            if state == "skipped" and not expected_skip:
+                scope["skipped"].append(dict(vm=findings[0]["vm"], resourceId=resource_id, reason=findings[0]["note"]))
+            if state == "failed" and authentication_required(findings[0].get("note", "")):
+                scope["guest"]["authenticationRequired"] = True
+                message = "Azure CLI sign-in is required. Run az login on the service host, then retry the remaining VMs. Further commands were not submitted."
+                scope["errors"].append(message)
+                if progress:
+                    progress(message)
+            save_results(destination, rows, scope)
+
+    # VMs are independent Run Commands, so they run concurrently; workers=1 keeps the old sequential order.
+    with ThreadPoolExecutor(max_workers=max(1, min(int(workers), 20)), thread_name_prefix="scout-guest") as pool:
+        for future in [pool.submit(handle, resource_id) for resource_id in vm_ids]:
+            future.result()
+    scope["guest"].pop("inFlight", None)
     scope["guest"].pop("currentVm", None)
     scope["guest"].pop("currentVmStartedAt", None)
     scope["guest"].pop("currentStage", None)
@@ -547,12 +855,15 @@ def run_guest(vm_ids, destination, *, subscription=None, all_subscriptions=False
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(prog="azure-php-scout guest", description="Inspect PHP on Windows/Linux VMs, including private VMs. Executes fixed scripts as root/SYSTEM through Azure Run Command.")
+    parser = argparse.ArgumentParser(prog="azure-php-scout guest", description="Inspect PHP (or Windows TeamViewer) on VMs, including private VMs. Executes fixed scripts as root/SYSTEM through Azure Run Command.")
     selection = parser.add_mutually_exclusive_group(required=True)
     selection.add_argument("--vm-id", action="append", help="complete VM resource ID; repeat for up to 50 selected VMs")
     selection.add_argument("--subscription", help="inspect every VM in this one subscription UUID, with or without a public IP")
     selection.add_argument("--all-subscriptions", action="store_true", help="automatically discover all subscriptions available to Azure CLI and inspect their Windows/Linux VMs")
     selection.add_argument("--retry-from", help="retry only failed/timed-out/cancelled/unsubmitted VMs from a guest results CSV, without the 50-VM limit; preserves the original report")
+    parser.add_argument("--inspect", choices=INSPECTIONS, default="php", help="software to inspect: php (Windows/Linux, default); teamviewer (Windows only; versions compared with TeamViewer bulletins); nemesiis (Windows only; IIS/.NET Framework build checked for CVE-2026-142748)")
+    parser.add_argument("--no-exposure", action="store_true", help="skip the public IP / network security group exposure analysis")
+    parser.add_argument("--guest-workers", type=int, default=5, help="VMs to inspect at the same time (1–20)")
     parser.add_argument("--guest-timeout", type=int, default=180, help="seconds to wait per VM (60–1800); remote scripts cannot be cancelled")
     parser.add_argument("--dry-run", action="store_true", help="read selected VM metadata and print the plan without executing guest commands")
     parser.add_argument("-o", "--output", default="guest-results.csv")
@@ -560,6 +871,8 @@ def main(argv=None):
     try:
         subscription = str(UUID(args.subscription)) if args.subscription else None
         ids = selected_vm_ids(args.vm_id) if args.vm_id else []
+        if not 1 <= args.guest_workers <= 20:
+            raise ValueError("Guest workers must be between 1 and 20")
         if not 60 <= args.guest_timeout <= 1800:
             raise ValueError("Guest timeout must be between 60 and 1800 seconds")
         destination = Path(args.output)
@@ -575,7 +888,7 @@ def main(argv=None):
             if args.all_subscriptions:
                 inventory = all_subscription_vms(runner=az_json)
                 for vm in inventory["vms"]:
-                    plan.append(dict(resourceId=vm["resourceId"], os=vm["os"], commandId=COMMANDS.get(vm["os"], ("unsupported",))[0]))
+                    plan.append(dict(resourceId=vm["resourceId"], os=vm["os"], commandId=commands_for(args.inspect).get(vm["os"], ("unsupported",))[0]))
                 print(json.dumps(dict(subscriptions=inventory["subscriptions"], errors=inventory["errors"], vms=plan), indent=2))
                 return 1 if inventory["errors"] else 0
             if subscription:
@@ -583,7 +896,7 @@ def main(argv=None):
             for resource_id in ids:
                 vm = az_json(["vm", "show", "--ids", resource_id, "--subscription", resource_id.split('/')[2]])
                 row = base_row(resource_id, vm)
-                plan.append(dict(resourceId=resource_id, os=row["os"], commandId=COMMANDS.get(row["os"], ("unsupported",))[0]))
+                plan.append(dict(resourceId=resource_id, os=row["os"], commandId=commands_for(args.inspect).get(row["os"], ("unsupported",))[0]))
             print(json.dumps(plan, indent=2))
             return 0
         stop = threading.Event()
@@ -591,7 +904,7 @@ def main(argv=None):
         for sig in (signal.SIGINT, signal.SIGTERM):
             previous[sig] = signal.signal(sig, lambda *_args: stop.set())
         try:
-            return run_guest(ids, destination, subscription=subscription, all_subscriptions=args.all_subscriptions, retry_from=args.retry_from, timeout=args.guest_timeout, stop=stop,
+            return run_guest(ids, destination, subscription=subscription, all_subscriptions=args.all_subscriptions, retry_from=args.retry_from, timeout=args.guest_timeout, stop=stop, inspection=args.inspect, workers=args.guest_workers, exposure=not args.no_exposure,
                              progress=lambda message: print(message, file=sys.stderr, flush=True))
         finally:
             for sig, handler in previous.items():

@@ -30,7 +30,9 @@ def summarize(rows):
     rows = list(rows)
     unique = {endpoint_key(row): row for row in rows}.values()
     result = dict(endpoints=0, responded=0, php=0, wordpress=0, potentiallyAffected=0, endOfLife=0, verifyVersion=0,
-                  nginx=0, nginxPotentiallyAffected=0, nginxVerify=0)
+                  nginx=0, nginxPotentiallyAffected=0, nginxVerify=0,
+                  teamviewer=0, teamviewerPotentiallyAffected=0, teamviewerVerify=0,
+                  nemesiis=0, nemesiisPotentiallyAffected=0, nemesiisVerify=0, internetExposed=0, exposedAndAffected=0)
     for row in unique:
         result["endpoints"] += 1
         result["responded"] += row.get("reachable") == "yes"
@@ -42,6 +44,15 @@ def summarize(rows):
         result["nginx"] += row.get("nginx") in ("yes", "probable")
         result["nginxPotentiallyAffected"] += row.get("nginxAssessment") == "potentially_affected"
         result["nginxVerify"] += row.get("nginxAssessment") in ("verify_version", "verify_http2")
+        result["teamviewer"] += row.get("teamviewer") in ("yes", "probable")
+        result["teamviewerPotentiallyAffected"] += row.get("teamviewerAssessment") == "potentially_affected"
+        result["teamviewerVerify"] += row.get("teamviewerAssessment") in ("verify_version", "end_of_life")
+        result["internetExposed"] += row.get("exposure") == "internet_exposed"
+        result["exposedAndAffected"] += row.get("exposure") == "internet_exposed" and "potentially_affected" in (
+            row.get("assessment"), row.get("nginxAssessment"), row.get("teamviewerAssessment"), row.get("nemesiisAssessment"))
+        result["nemesiis"] += row.get("nemesiis") in ("yes", "probable")
+        result["nemesiisPotentiallyAffected"] += row.get("nemesiisAssessment") == "potentially_affected"
+        result["nemesiisVerify"] += row.get("nemesiisAssessment") == "verify_version"
     result["guestVms"] = len({row.get("resourceId") for row in rows if row.get("evidenceSource") == "guest"})
     result["guestChecked"] = len({row.get("resourceId") for row in rows if row.get("guestStatus") in ("checked", "incomplete")})
     result["guestRetryable"] = len(retry_candidates(rows))
@@ -159,7 +170,7 @@ class JobManager:
     def command(self, config, folder):
         if config["mode"] == "guest":
             args = [sys.executable, "-m", "azure_php_scout", "guest", "-o", str(folder / "results.csv"),
-                    "--guest-timeout", str(config["guest_timeout"])]
+                    "--guest-timeout", str(config["guest_timeout"]), "--guest-workers", str(config.get("guest_workers", 5)), "--inspect", config.get("guest_inspect", "php")]
             if config.get("guest_retry_scan"):
                 args.extend(["--retry-from", str(self.directory(config["guest_retry_scan"]) / "results.csv")])
             elif config.get("guest_all_subscriptions"):

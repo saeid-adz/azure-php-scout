@@ -25,7 +25,7 @@ import zlib
 from .report import clean_text, csv_cell, write_html_report
 from .inventory import discover_azure
 from .discovery import WEB_PORTS, TLS_PORTS, discover_open_ports
-from .advisories import ASSESSMENT_FIELDS, NGINX_FIELDS, enrich
+from .advisories import ASSESSMENT_FIELDS, NEMESIIS_FIELDS, NGINX_FIELDS, TEAMVIEWER_FIELDS, enrich
 from . import __version__
 
 MAX_BODY = 300_000
@@ -36,7 +36,7 @@ META_FIELDS = ["subscription", "resourceGroup", "vm", "os", "powerState", "vmId"
                "inventoryNote", "resourceType", "resourceId", "subscriptionId", "publicNetworkAccess"]
 FIELDS = META_FIELDS + ["target", "hostname", "port", "url", "finalUrl", "reachable",
                         "httpStatus", "server", "title", "php", "phpVersion",
-                        "wordpress", "wordpressVersion", "evidence", "requests", "note", "tcpOpen", "service", "phpVersions", "stack", "nginx", "nginxVersion", "http2"] + ASSESSMENT_FIELDS + NGINX_FIELDS
+                        "wordpress", "wordpressVersion", "evidence", "requests", "note", "tcpOpen", "service", "phpVersions", "stack", "nginx", "nginxVersion", "http2", "teamviewer", "teamviewerVersion", "nemesiis", "systemWebVersion", "systemWeb2Version", "iisState", "osBuild", "netFrameworkRelease", "aspnetEnabled", "iisBindings", "appPools", "pendingReboot", "fixKbsInstalled", "publicIps", "exposure", "exposedPorts", "restrictedPorts", "exposureBasis"] + ASSESSMENT_FIELDS + NGINX_FIELDS + TEAMVIEWER_FIELDS + NEMESIIS_FIELDS
 
 
 def hostname(value):
